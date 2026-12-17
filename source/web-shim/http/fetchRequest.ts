@@ -55,6 +55,14 @@ function typedRequest<Response>(
   rawBodyParams?: unknown,
   requestOptions?: TypedRequestOptions
 ): Promise<Response> {
+  const beanEnv = (window as Window & {
+    __BEAN_ENV__?: { authRequired?: boolean; authenticated?: boolean };
+  }).__BEAN_ENV__;
+  if (beanEnv?.authRequired && !beanEnv?.authenticated) {
+    window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT));
+    return new Promise<Response>(() => {});
+  }
+
   const { isOctetStreamRequest, isOctetStreamResponse } =
     requestOptions || {};
 

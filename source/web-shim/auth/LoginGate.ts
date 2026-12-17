@@ -138,8 +138,7 @@ export function mountLoginGate(): void {
             (data.username as string) || username.value;
         }
         overlay.remove();
-        showUserBadge();
-        window.dispatchEvent(new CustomEvent('bean-daedalus-authenticated'));
+        window.location.reload();
       })
       .catch((err: Error) => {
         error.textContent = err.message;

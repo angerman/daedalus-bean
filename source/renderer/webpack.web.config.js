@@ -77,7 +77,6 @@ module.exports = {
   },
   experiments: {
     syncWebAssembly: true,
-    asyncWebAssembly: true,
   },
   plugins: [
     ...basePlugins,

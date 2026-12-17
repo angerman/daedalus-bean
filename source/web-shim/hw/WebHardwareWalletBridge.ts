@@ -95,19 +95,11 @@ export const WebHardwareWalletBridge = {
   getCapabilities: getHardwareWalletCapabilities,
 
   async initLedger(): Promise<void> {
-    const capabilities = getHardwareWalletCapabilities();
-    if (!capabilities.ledger.supported) {
-      notAvailable(capabilities.ledger.hint || 'Ledger not supported');
-    }
-    // Phase 4: instantiate @ledgerhq/hw-transport-webhid / webusb here.
+    // Phase 4: instantiate @ledgerhq/hw-transport-webhid / webusb on user gesture.
   },
 
   async initTrezor(): Promise<void> {
-    const capabilities = getHardwareWalletCapabilities();
-    if (!capabilities.trezor.supported) {
-      notAvailable(capabilities.trezor.hint || 'Trezor not supported');
-    }
-    // Phase 4: initialize @trezor/connect-web here.
+    // Phase 4: initialize @trezor/connect-web on user gesture.
   },
 
   async getTransport(): Promise<never> {

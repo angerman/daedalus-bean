@@ -59,8 +59,54 @@ class HttpsAgentStub {
   }
 }
 
-function nodeRequestStub(): never {
-  throw new Error('Node https is not available in the browser');
+function nodeRequestStub(_options?: unknown, cb?: (res: unknown) => void) {
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  const emit = (event: string, ...args: unknown[]) => {
+    const fns = listeners.get(event) || [];
+    fns.forEach((fn) => {
+      try {
+        fn(...args);
+      } catch {}
+    });
+  };
+  const req = {
+    on(event: string, fn: (...args: unknown[]) => void) {
+      const list = listeners.get(event) || [];
+      list.push(fn);
+      listeners.set(event, list);
+      return req;
+    },
+    write() {
+      return true;
+    },
+    abort() {},
+    destroy() {},
+    setTimeout() {
+      return req;
+    },
+    end() {
+      const resListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      const res = {
+        statusCode: 200,
+        statusMessage: 'OK',
+        headers: { 'content-type': 'application/json' },
+        on(event: string, fn: (...args: unknown[]) => void) {
+          const list = resListeners.get(event) || [];
+          list.push(fn);
+          resListeners.set(event, list);
+          return res;
+        },
+        setEncoding() {},
+      };
+      Promise.resolve().then(() => {
+        if (typeof cb === 'function') cb(res);
+        emit('response', res);
+        (resListeners.get('data') || []).forEach((fn) => fn('{}'));
+        (resListeners.get('end') || []).forEach((fn) => fn());
+      });
+    },
+  };
+  return req;
 }
 
 function bootstrap(): void {

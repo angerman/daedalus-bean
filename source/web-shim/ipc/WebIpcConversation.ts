@@ -28,3 +28,5 @@ export class WebIpcConversation<
       handler(payload as Incoming)) as (payload: unknown) => Promise<unknown>);
   }
 }
+
+export { WebIpcConversation as RendererIpcConversation };

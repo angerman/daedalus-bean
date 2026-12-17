@@ -32,3 +32,5 @@ export class WebIpcChannel<Incoming, Outgoing> extends IpcChannel<
       handler(payload as Incoming)) as (payload: unknown) => Promise<unknown>);
   }
 }
+
+export { WebIpcChannel as RendererIpcChannel };

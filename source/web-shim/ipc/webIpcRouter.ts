@@ -310,16 +310,34 @@ export async function invoke(channel: string, payload: unknown): Promise<unknown
   return handler(payload);
 }
 
+const lastEvents = new Map<string, unknown>();
+
 export function subscribe(channel: string, handler: Subscriber): () => void {
   const set = subscribers.get(channel) || new Set();
   set.add(handler);
   subscribers.set(channel, set);
+  if (lastEvents.has(channel)) {
+    const cached = lastEvents.get(channel);
+    Promise.resolve()
+      .then(() => handler(cached))
+      .catch(() => {});
+  } else if (channel === 'WALLET_PORT_CHANNEL') {
+    const port =
+      Number(window.location.port) ||
+      (window.location.protocol === 'https:' ? 443 : 80);
+    const synthetic = { port, ca: [], cert: [], key: [] };
+    lastEvents.set(channel, synthetic);
+    Promise.resolve()
+      .then(() => handler(synthetic))
+      .catch(() => {});
+  }
   return () => {
     set.delete(handler);
   };
 }
 
 export function dispatch(channel: string, payload: unknown): void {
+  lastEvents.set(channel, payload);
   const set = subscribers.get(channel);
   if (!set) {
     return;
@@ -344,6 +362,62 @@ export function startSseBridge(): void {
   }
   eventSource = new EventSource('/api/bridge/events', {
     withCredentials: true,
+  });
+  eventSource.addEventListener('wallet_port', (event) => {
+    try {
+      const data = JSON.parse((event as MessageEvent).data) as {
+        port?: number;
+        walletPort?: number;
+        ca?: number[];
+        cert?: number[];
+        key?: number[];
+      };
+      const port =
+        data.port ||
+        data.walletPort ||
+        Number(window.location.port) ||
+        (window.location.protocol === 'https:' ? 443 : 80);
+      dispatch('WALLET_PORT_CHANNEL', {
+        port,
+        ca: data.ca || [],
+        cert: data.cert || [],
+        key: data.key || [],
+      });
+    } catch {
+      // Ignore malformed SSE frames.
+    }
+  });
+  eventSource.addEventListener('node_startup_status', (event) => {
+    try {
+      const data = JSON.parse((event as MessageEvent).data) as {
+        phase?: string;
+        nodeStartupPhase?: string;
+      };
+      dispatch('NODE_STARTUP_STATUS_CHANNEL', {
+        phase: data.phase || data.nodeStartupPhase || 'ready',
+      });
+    } catch {
+      // Ignore malformed SSE frames.
+    }
+  });
+  eventSource.addEventListener('node_block_sync_progress', (event) => {
+    try {
+      const data = JSON.parse((event as MessageEvent).data) as {
+        kind?: string;
+        progress?: number;
+      };
+      if (data.kind) {
+        dispatch('NODE_BLOCK_SYNC_PROGRESS_CHANNEL', {
+          kind: data.kind,
+          progress: data.progress ?? 0,
+        });
+      }
+    } catch {
+      // Ignore malformed SSE frames.
+    }
+  });
+  eventSource.addEventListener('watchdog_stopped', () => {
+    dispatch('WATCHDOG_STOPPED_CHANNEL', undefined);
   });
   eventSource.onmessage = (event) => {
     try {
