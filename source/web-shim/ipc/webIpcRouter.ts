@@ -23,6 +23,13 @@ import {
   GET_STATE_DIRECTORY_PATH_CHANNEL,
   GET_SYSTEM_LOCALE_CHANNEL,
   GET_WASM_BINARY_CHANNEL,
+  DERIVE_ADDRESS_CHANNEL,
+  DERIVE_XPUB_CHANNEL,
+  RESET_ACTION_TREZOR_CHANNEL,
+  SHOW_ADDRESS_CHANNEL,
+  SIGN_TRANSACTION_LEDGER_CHANNEL,
+  SIGN_TRANSACTION_TREZOR_CHANNEL,
+  WAIT_FOR_LEDGER_DEVICES,
   GOVERNANCE_DREP_ANCHOR_CHANNEL,
   INTROSPECT_ADDRESS_CHANNEL,
   MITHRIL_COMMAND_CHANNEL,
@@ -222,28 +229,40 @@ register(GENERATE_FILE_META_CHANNEL, (payload) => ({
   filePath: (payload as { filePath?: string } | undefined)?.filePath || '',
 }));
 
-register(GET_HARDWARE_WALLET_TRANSPORT_CHANNEL, () =>
-  WebHardwareWalletBridge.getTransport()
+register(GET_HARDWARE_WALLET_TRANSPORT_CHANNEL, (payload) =>
+  WebHardwareWalletBridge.getTransport(
+    payload as Parameters<typeof WebHardwareWalletBridge.getTransport>[0]
+  )
 );
 
-register(GET_EXTENDED_PUBLIC_KEY_CHANNEL, () =>
-  WebHardwareWalletBridge.getExtendedPublicKey()
+register(GET_EXTENDED_PUBLIC_KEY_CHANNEL, (payload) =>
+  WebHardwareWalletBridge.getExtendedPublicKey(
+    payload as Parameters<
+      typeof WebHardwareWalletBridge.getExtendedPublicKey
+    >[0]
+  )
 );
 
-register(GET_CARDANO_ADA_APP_CHANNEL, () =>
-  WebHardwareWalletBridge.getCardanoApp()
+register(GET_CARDANO_ADA_APP_CHANNEL, (payload) =>
+  WebHardwareWalletBridge.getCardanoApp(
+    payload as Parameters<typeof WebHardwareWalletBridge.getCardanoApp>[0]
+  )
 );
 
 register(GET_HARDWARE_WALLET_CONNECTION_CHANNEL, () =>
   WebHardwareWalletBridge.connect()
 );
 
-register('SIGN_TRANSACTION_LEDGER_CHANNEL', () =>
-  WebHardwareWalletBridge.signTransactionLedger()
+register(SIGN_TRANSACTION_LEDGER_CHANNEL, (payload) =>
+  WebHardwareWalletBridge.signTransactionLedger(
+    payload as Parameters<
+      typeof WebHardwareWalletBridge.signTransactionLedger
+    >[0]
+  )
 );
 
-register('SIGN_TRANSACTION_TREZOR_CHANNEL', () =>
-  WebHardwareWalletBridge.signTransactionTrezor()
+register(SIGN_TRANSACTION_TREZOR_CHANNEL, (payload) =>
+  WebHardwareWalletBridge.signTransactionTrezor(payload)
 );
 
 register(GET_INIT_TREZOR_CONNECT_CHANNEL, () =>
@@ -254,19 +273,31 @@ register(GET_INIT_LEDGER_CONNECT_CHANNEL, () =>
   WebHardwareWalletBridge.initLedger()
 );
 
-register('DERIVE_XPUB_CHANNEL', () => WebHardwareWalletBridge.deriveXpub());
-
-register('DERIVE_ADDRESS_CHANNEL', () =>
-  WebHardwareWalletBridge.deriveAddress()
+register(DERIVE_XPUB_CHANNEL, (payload) =>
+  WebHardwareWalletBridge.deriveXpub(
+    payload as Parameters<typeof WebHardwareWalletBridge.deriveXpub>[0]
+  )
 );
 
-register('SHOW_ADDRESS_CHANNEL', () => WebHardwareWalletBridge.showAddress());
-
-register('RESET_ACTION_TREZOR_CHANNEL', () =>
-  WebHardwareWalletBridge.resetTrezorAction()
+register(DERIVE_ADDRESS_CHANNEL, (payload) =>
+  WebHardwareWalletBridge.deriveAddress(
+    payload as Parameters<typeof WebHardwareWalletBridge.deriveAddress>[0]
+  )
 );
 
-register('WAIT_FOR_LEDGER_DEVICES', () =>
+register(SHOW_ADDRESS_CHANNEL, async (payload) => {
+  await WebHardwareWalletBridge.showAddress(
+    payload as Parameters<typeof WebHardwareWalletBridge.showAddress>[0]
+  );
+  return undefined;
+});
+
+register(RESET_ACTION_TREZOR_CHANNEL, async () => {
+  await WebHardwareWalletBridge.resetTrezorAction();
+  return undefined;
+});
+
+register(WAIT_FOR_LEDGER_DEVICES, () =>
   WebHardwareWalletBridge.waitForDevices()
 );
 
