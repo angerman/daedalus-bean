@@ -1,0 +1,110 @@
+import type { Environment } from '../common/types/environment.types';
+import logger from './logger-shim';
+import { ipcRenderer } from './electron-mock';
+import { startSseBridge } from './ipc/webIpcRouter';
+import { mountIfNeeded, showUserBadge } from './auth/LoginGate';
+
+/**
+ * Synchronous browser bootstrap for the Daedalus web SPA. Must be the
+ * first entry in the webpack bundle so `global.*` is populated before
+ * MobX stores and AdaApi instantiate.
+ */
+
+function environmentDefaults(): Environment {
+  return {
+    network: 'mainnet',
+    apiVersion: '1.0.0',
+    nodeVersion: 'dev',
+    current: 'production',
+    isDev: false,
+    isTest: false,
+    isProduction: true,
+    isMainnet: true,
+    isStaging: false,
+    isTestnet: false,
+    isAlonzoPurple: false,
+    isVasilDev: false,
+    isPreprod: false,
+    isPreview: false,
+    isShelleyQA: false,
+    isSelfnode: false,
+    isDevelopment: false,
+    build: 'web',
+    buildNumber: 'web',
+    platform: 'linux',
+    platformVersion: '',
+    mainProcessID: '',
+    rendererProcessID: '',
+    os: 'Linux',
+    system: '',
+    cpu: [],
+    ram: 0,
+    hasMetHardwareRequirements: true,
+    installerVersion: 'web',
+    version: '11.3.0',
+    isWindows: false,
+    isMacOS: false,
+    isLinux: true,
+    isAppleSilicon: false,
+    isBlankScreenFixActive: false,
+    keepLocalClusterRunning: false,
+    analyticsFeatureEnabled: true,
+    votingVisibleOverride: true,
+  };
+}
+
+class HttpsAgentStub {
+  constructor() {
+    // Browser has no TLS sockets; fetch() handles transport.
+  }
+}
+
+function nodeRequestStub(): never {
+  throw new Error('Node https is not available in the browser');
+}
+
+function bootstrap(): void {
+  const serverEnv = (window as Window & { __BEAN_ENV__?: object })
+    .__BEAN_ENV__ as
+    | Partial<Environment> & { buildLabel?: string }
+    | undefined;
+
+  const environment: Environment = {
+    ...environmentDefaults(),
+    ...(serverEnv || {}),
+  };
+
+  const globals = globalThis as unknown as Record<string, unknown>;
+  globals.environment = environment;
+  globals.os = { platform: 'linux' };
+  globals.isFlight = false;
+  globals.legacyStateDir = '';
+  globals.smashUrl = '';
+  globals.buildLabel =
+    serverEnv?.buildLabel || 'Bean Daedalus Web 11.3.0';
+  globals.electronLog = logger;
+  globals.ipcRenderer = ipcRenderer;
+  globals.https = { Agent: HttpsAgentStub, request: nodeRequestStub };
+  globals.http = { Agent: HttpsAgentStub, request: nodeRequestStub };
+
+  const env = (window as Window & { __BEAN_ENV__?: object }).__BEAN_ENV__ as
+    | { authRequired?: boolean; authenticated?: boolean }
+    | undefined;
+  const isAuthenticated = Boolean(
+    env?.authenticated || !env?.authRequired
+  );
+
+  if (isAuthenticated) {
+    startSseBridge();
+    if (env?.authenticated) {
+      showUserBadge();
+    }
+  }
+  mountIfNeeded();
+
+  window.addEventListener('bean-daedalus-authenticated', () => {
+    startSseBridge();
+  });
+}
+
+bootstrap();

@@ -1,0 +1,647 @@
+{
+  "_meta": {
+    "contract": "cardano-wallet v2 wire format as consumed by Daedalus v11.3.0",
+    "sourceTypes": [
+      "source/renderer/app/api/network/types.ts (NetworkInfoResponse, NetworkClockResponse, GetNetworkParametersApiResponse)",
+      "source/renderer/app/api/wallets/types.ts (AdaWallet, LegacyAdaWallet, WalletUtxos, TransferFundsResponse)",
+      "source/renderer/app/api/addresses/types.ts (Address, InspectAddressResponse)",
+      "source/renderer/app/api/transactions/types.ts (Transaction, TransactionFee, ConstructTransactionResponse)",
+      "source/renderer/app/api/staking/types.ts (AdaApiStakePool, GetSmashSettingsResponse, CheckSmashServerHealthApiResponse)",
+      "source/renderer/app/api/assets/types.ts (ApiToken, ApiAsset)",
+      "source/renderer/app/api/transactions/requests/selectCoins.ts (SelectCoinsResponseType)"
+    ],
+    "notes": [
+      "All quantity/unit pairs follow cardano-wallet: {\"quantity\": <number>, \"unit\": \"lovelace\" | \"ada\" | \"block\" | \"percent\" | \"microsecond\" | \"percentage\"}. Lovelace values are JSON integers (parsed with json-bigint).",
+      "Timestamps are ISO-8601 UTC strings. Wallet IDs are 40-hex-char blake2b-160 hashes. Tx IDs are 64-hex. Shelley base addresses use the addr1q/bech32 form.",
+      "Keys in each entry are endpoint paths; values are the exact wire JSON the Daedalus API layer (api.ts / utils/request.ts) expects. Omit optional fields entirely rather than sending null where the type marks them optional, except where upstream always emits null (e.g. network_tip)."
+    ]
+  },
+  "GET /v2/network/information": {
+    "sync_progress": {
+      "status": "ready"
+    },
+    "node_tip": {
+      "slot_number": 129604250,
+      "epoch_number": 564,
+      "height": {
+        "quantity": 12960425,
+        "unit": "block"
+      }
+    },
+    "network_tip": {
+      "slot_number": 129604250,
+      "epoch_number": 564
+    },
+    "next_epoch": {
+      "epoch_number": 565,
+      "epoch_start_time": "2026-12-19T21:44:51Z"
+    }
+  },
+  "GET /v2/network/information/syncing": {
+    "sync_progress": {
+      "status": "syncing",
+      "progress": {
+        "quantity": 99.42,
+        "unit": "percent"
+      }
+    },
+    "node_tip": {
+      "slot_number": 129604250,
+      "epoch_number": 564,
+      "height": {
+        "quantity": 12960425,
+        "unit": "block"
+      }
+    },
+    "network_tip": {
+      "slot_number": 129604420,
+      "epoch_number": 564
+    },
+    "next_epoch": {
+      "epoch_number": 565,
+      "epoch_start_time": "2026-12-19T21:44:51Z"
+    }
+  },
+  "GET /v2/network/clock": {
+    "status": "available",
+    "offset": {
+      "quantity": 42,
+      "unit": "microsecond"
+    }
+  },
+  "GET /v2/network/parameters": {
+    "genesis_block_hash": "f5a5fc0377d901961db386391f4728ad4d35d699d83244f68fe743195578d",
+    "blockchain_start_time": "2017-09-23T21:44:51Z",
+    "slot_length": {
+      "quantity": 1,
+      "unit": "second"
+    },
+    "epoch_length": {
+      "quantity": 432000,
+      "unit": "slot"
+    },
+    "security_parameter": {
+      "quantity": 2160,
+      "unit": "block"
+    },
+    "active_slot_coefficient": {
+      "quantity": 0.05,
+      "unit": "unitless"
+    },
+    "decentralization_level": {
+      "quantity": 0.7,
+      "unit": "unitless"
+    },
+    "desired_pool_number": 500,
+    "minimum_utxo_value": {
+      "quantity": 1000000,
+      "unit": "lovelace"
+    },
+    "eras": {
+      "byron": {
+        "epoch_start_time": "2017-09-23T21:44:51Z",
+        "epoch_number": 0
+      },
+      "shelley": {
+        "epoch_start_time": "2020-07-29T21:44:51Z",
+        "epoch_number": 208
+      },
+      "allegra": {
+        "epoch_start_time": "2020-12-07T21:44:51Z",
+        "epoch_number": 236
+      },
+      "mary": {
+        "epoch_start_time": "2021-03-01T21:44:51Z",
+        "epoch_number": 244
+      }
+    }
+  },
+  "GET /v2/settings": {
+    "pool_metadata_source": "direct"
+  },
+  "GET /v2/wallets": [
+    {
+      "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+      "address_pool_gap": 20,
+      "balance": {
+        "available": {
+          "quantity": 12480000000,
+          "unit": "lovelace"
+        },
+        "total": {
+          "quantity": 12550000000,
+          "unit": "lovelace"
+        },
+        "reward": {
+          "quantity": 70000000,
+          "unit": "lovelace"
+        }
+      },
+      "assets": {
+        "available": [
+          {
+            "policy_id": "f0ff48d3392574d5d777da5edd45fba6b4d4f42c97d6d0e4cf6b4b0a",
+            "asset_name": "434f4f4b24",
+            "quantity": 500
+          }
+        ],
+        "total": [
+          {
+            "policy_id": "f0ff48d3392574d5d777da5edd45fba6b4d4f42c97d6d0e4cf6b4b0a",
+            "asset_name": "434f4f4b24",
+            "quantity": 500
+          }
+        ]
+      },
+      "delegation": {
+        "active": {
+          "status": "delegating",
+          "target": "pool1e2k6rn0th4dvtnkpx5hndqnlt4c25aouolgltqr2zx5xv6tr7z8f0",
+          "voting": {
+            "kind": "drep",
+            "drep": {
+              "raw": "drep1yg8kgqhrrmitrqumumqyk5t6foc4l8yhvr5p0k9qqcw0fc8kqr",
+              "cip129": "drep1yg8kgqhrrmitrqumumqyk5t6foc4l8yhvr5p0k9qqcw0fc8kqr",
+              "credentialType": "key"
+            },
+            "source": "verified"
+          }
+        }
+      },
+      "name": "Main Wallet",
+      "passphrase": {
+        "last_updated_at": "2026-11-02T10:15:30Z"
+      },
+      "state": {
+        "status": "ready"
+      },
+      "discovery": "sequential",
+      "isLegacy": false,
+      "isHardwareWallet": false
+    }
+  ],
+  "GET /v2/wallets/{id}": {
+    "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+    "address_pool_gap": 20,
+    "balance": {
+      "available": {
+        "quantity": 12480000000,
+        "unit": "lovelace"
+      },
+      "total": {
+        "quantity": 12550000000,
+        "unit": "lovelace"
+      },
+      "reward": {
+        "quantity": 70000000,
+        "unit": "lovelace"
+      }
+    },
+    "assets": {
+      "available": [
+        {
+          "policy_id": "f0ff48d3392574d5d777da5edd45fba6b4d4f42c97d6d0e4cf6b4b0a",
+          "asset_name": "434f4f4b24",
+          "quantity": 500
+        }
+      ],
+      "total": [
+        {
+          "policy_id": "f0ff48d3392574d5d777da5edd45fba6b4d4f42c97d6d0e4cf6b4b0a",
+          "asset_name": "434f4f4b24",
+          "quantity": 500
+        }
+      ]
+    },
+    "delegation": {
+      "active": {
+        "status": "voting_and_delegating",
+        "target": "pool1e2k6rn0th4dvtnkpx5hndqnlt4c25aouolgltqr2zx5xv6tr7z8f0",
+        "voting": {
+          "kind": "drep",
+          "drep": {
+            "raw": "drep1yg8kgqhrrmitrqumumqyk5t6foc4l8yhvr5p0k9qqcw0fc8kqr",
+            "cip129": "drep1yg8kgqhrrmitrqumumqyk5t6foc4l8yhvr5p0k9qqcw0fc8kqr",
+            "credentialType": "key"
+          },
+          "source": "verified"
+        }
+      },
+      "next": {
+        "status": "voting_and_delegating",
+        "target": "pool1e2k6rn0th4dvtnkpx5hndqnlt4c25aouolgltqr2zx5xv6tr7z8f0",
+        "voting": {
+          "kind": "abstain"
+        },
+        "changes_at": {
+          "epoch_number": 565,
+          "epoch_start_time": "2026-12-19T21:44:51Z"
+        }
+      }
+    },
+    "name": "Main Wallet",
+    "passphrase": {
+      "last_updated_at": "2026-11-02T10:15:30Z"
+    },
+    "state": {
+      "status": "ready"
+    },
+    "discovery": "sequential",
+    "isLegacy": false,
+    "isHardwareWallet": false
+  },
+  "GET /v2/wallets/{id}/assets": [
+    {
+      "policy_id": "f0ff48d3392574d5d777da5edd45fba6b4d4f42c97d6d0e4cf6b4b0a",
+      "asset_name": "434f4f4b24",
+      "fingerprint": "asset1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "metadata": {
+        "name": "GOOK",
+        "description": "Example governance token",
+        "ticker": "GOOK",
+        "decimals": 0
+      }
+    }
+  ],
+  "GET /v2/byron-wallets": [
+    {
+      "id": "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5",
+      "balance": {
+        "available": {
+          "quantity": 2500000000,
+          "unit": "lovelace"
+        },
+        "total": {
+          "quantity": 2500000000,
+          "unit": "lovelace"
+        },
+        "reward": {
+          "quantity": 0,
+          "unit": "lovelace"
+        }
+      },
+      "name": "Legacy Byron Wallet",
+      "passphrase": {
+        "last_updated_at": "2024-05-11T08:00:00Z"
+      },
+      "state": {
+        "status": "ready"
+      },
+      "discovery": "random",
+      "tip": {
+        "slot_number": 129604250,
+        "epoch_number": 564,
+        "height": {
+          "quantity": 12960425,
+          "unit": "block"
+        }
+      }
+    }
+  ],
+  "GET /v2/shared-wallets": [],
+  "GET /v2/wallets/{id}/addresses": [
+    {
+      "id": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x4",
+      "state": "used",
+      "derivation_path": ["1852'", "1815'", "0'", "0", "0"]
+    },
+    {
+      "id": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x5",
+      "state": "unused",
+      "derivation_path": ["1852'", "1815'", "0'", "0", "1"]
+    },
+    {
+      "id": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x6",
+      "state": "unused",
+      "derivation_path": ["1852'", "1815'", "0'", "0", "2"]
+    }
+  ],
+  "GET /v2/addresses/{id}": {
+    "address_style": "Shelley",
+    "stake_reference": "by value",
+    "network_tag": 1,
+    "spending_key_hash": "3a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+    "stake_key_hash": "4b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5"
+  },
+  "POST /v2/wallets/{id}/payment-fees": {
+    "estimated_min": {
+      "quantity": 168564,
+      "unit": "lovelace"
+    },
+    "estimated_max": {
+      "quantity": 172340,
+      "unit": "lovelace"
+    },
+    "deposit": {
+      "quantity": 0,
+      "unit": "lovelace"
+    },
+    "minimum_coins": [
+      {
+        "quantity": 3440524,
+        "unit": "lovelace"
+      }
+    ]
+  },
+  "GET /v2/wallets/{id}/transactions": [
+    {
+      "id": "c8a1f2b3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1",
+      "amount": {
+        "quantity": 5000000,
+        "unit": "lovelace"
+      },
+      "fee": {
+        "quantity": 168564,
+        "unit": "lovelace"
+      },
+      "deposit_taken": {
+        "quantity": 0,
+        "unit": "lovelace"
+      },
+      "deposit_returned": {
+        "quantity": 0,
+        "unit": "lovelace"
+      },
+      "inserted_at": {
+        "time": "2026-12-17T09:31:12Z",
+        "block": {
+          "slot_number": 129604250,
+          "epoch_number": 564
+        }
+      },
+      "depth": {
+        "quantity": 12,
+        "unit": "block"
+      },
+      "direction": "outgoing",
+      "inputs": [
+        {
+          "address": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x4",
+          "amount": {
+            "quantity": 10000000,
+            "unit": "lovelace"
+          },
+          "id": "c8a1f2b3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1",
+          "index": 0
+        }
+      ],
+      "outputs": [
+        {
+          "address": "addr1q9z3k5m7n0p2q4r6s8t0u2v4w6x8y0z2a4b6c8d0e2f4g6h8j0k2l4m6n8p",
+          "amount": {
+            "quantity": 5000000,
+            "unit": "lovelace"
+          }
+        },
+        {
+          "address": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x4",
+          "amount": {
+            "quantity": 4831436,
+            "unit": "lovelace"
+          }
+        }
+      ],
+      "withdrawals": [],
+      "status": "in_ledger",
+      "metadata": {
+        "61284": {
+          "map": [
+            {
+              "k": {
+                "string": "voter"
+              },
+              "v": {
+                "bytes": "aabbcc"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "d9b2e4f6a8c0d2e4f6a8c0d2e4f6a8c0d2e4f6a8c0d2e4f6a8c0d2e4f6a8c0d2e4f6",
+      "amount": {
+        "quantity": 2000000,
+        "unit": "lovelace"
+      },
+      "fee": {
+        "quantity": 170000,
+        "unit": "lovelace"
+      },
+      "deposit_taken": {
+        "quantity": 0,
+        "unit": "lovelace"
+      },
+      "deposit_returned": {
+        "quantity": 0,
+        "unit": "lovelace"
+      },
+      "pending_since": {
+        "time": "2026-12-17T10:02:44Z",
+        "block": {
+          "slot_number": 129604250,
+          "epoch_number": 564,
+          "height": {
+            "quantity": 12960425,
+            "unit": "block"
+          }
+        }
+      },
+      "depth": {
+        "quantity": 0,
+        "unit": "block"
+      },
+      "direction": "incoming",
+      "inputs": [],
+      "outputs": [
+        {
+          "address": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x4",
+          "amount": {
+            "quantity": 2000000,
+            "unit": "lovelace"
+          }
+        }
+      ],
+      "withdrawals": [
+        {
+          "stake_address": "stake1uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "amount": {
+            "quantity": 150000,
+            "unit": "lovelace"
+          }
+        }
+      ],
+      "status": "pending",
+      "certificates": [
+        {
+          "pool": "pool1e2k6rn0th4dvtnkpx5hndqnlt4c25aouolgltqr2zx5xv6tr7z8f0",
+          "certificate_type": "delegate",
+          "reward_account_path": ["1852'", "1815'", "0'", "2", "0"]
+        }
+      ]
+    }
+  ],
+  "POST /v2/wallets/{id}/transactions-construct": {
+    "fee": {
+      "quantity": 168564,
+      "unit": "lovelace"
+    },
+    "coin_selection": {
+      "inputs": [
+        {
+          "address": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x4",
+          "amount": {
+            "quantity": 10000000,
+            "unit": "lovelace"
+          },
+          "id": "c8a1f2b3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1",
+          "index": 0,
+          "derivation_path": ["1852'", "1815'", "0'", "0", "0"]
+        }
+      ],
+      "outputs": [
+        {
+          "address": "addr1q9z3k5m7n0p2q4r6s8t0u2v4w6x8y0z2a4b6c8d0e2f4g6h8j0k2l4m6n8p",
+          "amount": {
+            "quantity": 5000000,
+            "unit": "lovelace"
+          },
+          "derivation_path": []
+        }
+      ],
+      "change": [
+        {
+          "address": "addr1q8k7m0v9w3x2y5z8a1b4c7d0e3f6g9h2j5k8l1m4n7p0q3r6s9t2u5v8w1x4",
+          "amount": {
+            "quantity": 4831436,
+            "unit": "lovelace"
+          },
+          "derivation_path": ["1852'", "1815'", "0'", "0", "0"]
+        }
+      ],
+      "withdrawals": [],
+      "certificates": [],
+      "deposits_taken": [],
+      "deposits_returned": []
+    },
+    "transaction": "84a300d2812212000f4240a91a7f8c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1"
+  },
+  "GET /v2/wallets/{id}/statistics/utxos": {
+    "total": {
+      "quantity": 8,
+      "unit": "lovelace"
+    },
+    "scale": "log10",
+    "distribution": {
+      "1": 2,
+      "2": 3,
+      "3": 2,
+      "4": 1
+    }
+  },
+  "GET /v2/stake-pools": [
+    {
+      "id": "pool1e2k6rn0th4dvtnkpx5hndqnlt4c25aouolgltqr2zx5xv6tr7z8f0",
+      "metrics": {
+        "non_myopic_member_rewards": {
+          "quantity": 1200000,
+          "unit": "lovelace"
+        },
+        "produced_blocks": {
+          "quantity": 45,
+          "unit": "block"
+        },
+        "relative_stake": {
+          "quantity": 0.08,
+          "unit": "percent"
+        },
+        "saturation": 62.4
+      },
+      "cost": {
+        "quantity": 170000000,
+        "unit": "lovelace"
+      },
+      "margin": {
+        "quantity": 3,
+        "unit": "percent"
+      },
+      "metadata": {
+        "ticker": "SOYN",
+        "name": "Sovereign Pool",
+        "description": "Sovereign mode pool operating from a ROCK Pi 4B appliance.",
+        "homepage": "https://example.com"
+      },
+      "pledge": {
+        "quantity": 1000000000,
+        "unit": "lovelace"
+      },
+      "retirement": {
+        "epoch_number": 600,
+        "epoch_start_time": "2027-08-14T21:44:51Z"
+      },
+      "flags": []
+    },
+    {
+      "id": "pool1d6xk6uv7zgp4w9jr2av2z0yh3prc23ltempwjk8d0x60qg2ptysw468",
+      "metrics": {
+        "non_myopic_member_rewards": {
+          "quantity": 980000,
+          "unit": "lovelace"
+        },
+        "produced_blocks": {
+          "quantity": 38,
+          "unit": "block"
+        },
+        "relative_stake": {
+          "quantity": 0.05,
+          "unit": "percent"
+        },
+        "saturation": 41.2
+      },
+      "cost": {
+        "quantity": 170000000,
+        "unit": "lovelace"
+      },
+      "margin": {
+        "quantity": 2.5,
+        "unit": "percent"
+      },
+      "metadata": {
+        "ticker": "BEAN",
+        "name": "Bean Reserve Pool",
+        "description": "Community pool backed by cardano-bean.",
+        "homepage": "https://example.org"
+      },
+      "pledge": {
+        "quantity": 500000000,
+        "unit": "lovelace"
+      },
+      "retirement": {
+        "epoch_number": 600,
+        "epoch_start_time": "2027-08-14T21:44:51Z"
+      },
+      "flags": ["delisted"]
+    }
+  ],
+  "GET /v2/smash/health": {
+    "health": "available"
+  },
+  "errors": {
+    "not_enough_money": {
+      "code": "not_enough_money",
+      "message": "Not enough money to cover the transaction."
+    },
+    "wrong_encryption_passphrase": {
+      "code": "wrong_encryption_passphrase",
+      "message": "Provided passphrase is not correct."
+    },
+    "utxo_too_small": {
+      "code": "utxo_too_small",
+      "message": "Expected min coin value:  3440524 lovelace. Constructing an invalid transaction..."
+    },
+    "wallet_already_exists": {
+      "code": "wallet_already_exists",
+      "message": "A wallet with the same ID already exists."
+    }
+  }
+}
