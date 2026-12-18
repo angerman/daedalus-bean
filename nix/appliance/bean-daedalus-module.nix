@@ -1,0 +1,444 @@
+# bean-daedalus-module.nix — Phase 4 NixOS appliance module.
+#
+# De-Electronified Daedalus web appliance for the Radxa ROCK Pi 4B:
+#   Caddy (TLS 1.3, LAN and/or Tailscale) -> static SPA + reverse proxy over
+#   the Unix socket /run/bean-wallet/http.sock -> bean-wallet (Java 25,
+#   bean-wallet serve) -> cardano-bean over its N2C Unix socket.
+#
+# This module lives entirely in nix/appliance/ and modifies no upstream
+# Daedalus files. Service names, users, paths and limits mirror the real
+# appliance module (cardano-bean-rockpi.nix in the infra repo) and PLAN.md
+# Sections 4-5. Lock-ins implemented here:
+#   * both LAN (tls internal) and Tailscale (tailscale cert) transports,
+#     with optional per-device client mTLS on the LAN vhost;
+#   * mainnet defaults to --no-hot-wallets (hardware/watch-only only);
+#   * sovereign mode: bean-wallet kernel-airgapped (PrivateNetwork +
+#     AF_UNIX only) — no outbound network from the wallet process;
+#   * strict CSP / no CORS / HSTS; Host+Origin+CSRF checks stay in
+#     bean-wallet itself (see --allowed-hosts below).
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.bean-daedalus;
+
+  # Hosts bean-wallet accepts in the Host header (DNS-rebinding defence).
+  allowedHosts = cfg.lanHosts ++ lib.optional (cfg.tailscaleFqdn != null) cfg.tailscaleFqdn;
+
+  # Null-safe package interpolation: the assertions below produce the real
+  # error message when enable = true but a package was not supplied.
+  beanWalletJar =
+    if cfg.beanWalletPackage == null then "/nonexistent/bean-wallet.jar"
+    else "${cfg.beanWalletPackage}/share/bean-wallet/bean-wallet.jar";
+  daedalusWebRoot =
+    if cfg.daedalusWebPackage == null then "/nonexistent/daedalus-web"
+    else "${cfg.daedalusWebPackage}/share/daedalus-web";
+
+  # Strict CSP; Trezor Connect origins are added only when explicitly enabled.
+  connectSrc = "connect-src 'self'"
+    + lib.optionalString cfg.enableTrezorConnect " https://connect.trezor.io http://127.0.0.1:21325";
+  contentSecurityPolicy = lib.concatStringsSep "; " [
+    "default-src 'self'"
+    "script-src 'self' 'wasm-unsafe-eval'"
+    "style-src 'self' 'unsafe-inline'"
+    "img-src 'self' data: blob:"
+    "font-src 'self'"
+    connectSrc
+    "frame-ancestors 'none'"
+    "base-uri 'none'"
+    "form-action 'self'"
+    "object-src 'none'"
+  ];
+
+  # Shared Caddy header/CSP block (no CORS headers are ever emitted).
+  caddyHeaders = ''
+    header {
+      Strict-Transport-Security "max-age=31536000"
+      X-Content-Type-Options "nosniff"
+      X-Frame-Options "DENY"
+      Referrer-Policy "no-referrer"
+      Content-Security-Policy "${contentSecurityPolicy}"
+    }
+  '';
+
+  # API routes + SPA fallback, identical for the LAN and Tailscale vhosts.
+  caddyRoutes = ''
+    handle /api/bridge/events {
+      reverse_proxy unix//run/bean-wallet/http.sock {
+        flush_interval -1
+      }
+    }
+    handle /v2/* {
+      reverse_proxy unix//run/bean-wallet/http.sock
+    }
+    handle /api/bridge/* {
+      reverse_proxy unix//run/bean-wallet/http.sock
+    }
+    handle {
+      root * ${daedalusWebRoot}
+      try_files {path} /index.html
+      file_server {
+        precompressed br gzip
+      }
+    }
+  '';
+
+  # LAN TLS line: plain internal CA, or internal CA + require_and_verify
+  # client mTLS (single `tls` directive; client_auth is its subdirective).
+  lanTls =
+    if cfg.enableClientMtls then ''
+      tls internal {
+        client_auth {
+          mode require_and_verify
+          trusted_ca_cert_file ${cfg.clientCaFile}
+        }
+      }
+    ''
+    else "tls internal";
+
+  tailscaleCertFile = "/var/lib/caddy/tailscale.crt";
+  tailscaleKeyFile = "/var/lib/caddy/tailscale.key";
+in
+{
+  options.services.bean-daedalus = {
+    enable = lib.mkEnableOption "the Daedalus web appliance (Caddy + bean-wallet)";
+
+    network = lib.mkOption {
+      type = lib.types.enum [ "mainnet" "preprod" "preview" ];
+      default = "mainnet";
+      description = "Cardano network bean-wallet serves. Mainnet defaults to --no-hot-wallets (see noHotWallets).";
+    };
+
+    noHotWallets = lib.mkOption {
+      type = lib.types.bool;
+      description = ''
+        Reject hot (mnemonic) wallets: only watch-only / hardware wallets.
+        Defaults to true on mainnet and false otherwise; set explicitly to
+        override (e.g. --allow-hot-wallets on mainnet for WalletVault).
+      '';
+    };
+
+    sovereignMode = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Sovereign airgap for bean-wallet: --sovereign-mode plus systemd
+        PrivateNetwork=true and RestrictAddressFamilies=['AF_UNIX'], so the
+        kernel forbids every outbound TCP/UDP flow from the wallet process.
+      '';
+    };
+
+    enableLan = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Serve the LAN vhost (Caddy tls internal for lanHosts, port 443).";
+    };
+
+    lanHosts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "bean.local" "storage.local" ];
+      description = "Hostnames for the LAN vhost; also bean-wallet's --allowed-hosts.";
+    };
+
+    enableTailscale = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Serve a second vhost on tailscale0 using a `tailscale cert` certificate for tailscaleFqdn.";
+    };
+
+    tailscaleFqdn = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Tailnet FQDN (e.g. bean.<tailnet>.ts.net) for the Tailscale vhost; required when enableTailscale.";
+    };
+
+    enableClientMtls = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Require_and_verify client certificates on the LAN vhost (Layer-1 appliance auth).";
+    };
+
+    clientCaFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "CA file used to verify LAN client certificates; required when enableClientMtls.";
+    };
+
+    enableTrezorConnect = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Extend CSP connect-src with https://connect.trezor.io http://127.0.0.1:21325 for Trezor Connect Web.";
+    };
+
+    daedalusWebPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = ''
+        Pre-built static bundle from daedalus-web.nix (callPackage with the
+        off-box dist/web). Required when enable = true.
+      '';
+    };
+
+    beanWalletPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = ''
+        bean-wallet package providing share/bean-wallet/bean-wallet.jar
+        (built off-box). Required when enable = true.
+      '';
+    };
+
+    jdkPackage = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.temurin-bin-25;
+      description = "JDK 25 runtime used to launch bean-wallet.jar.";
+    };
+
+    nodeSocket = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/cardano-bean/node.socket";
+      description = "cardano-bean N2C Unix socket passed as --node-socket.";
+    };
+
+    nodeStatusFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/cardano-bean/status.json";
+      description = "cardano-bean status file passed as --node-status-file.";
+    };
+
+    nodeServiceName = lib.mkOption {
+      type = lib.types.str;
+      default = "cardano-bean-mainnet.service";
+      description = "cardano-bean unit bean-wallet wants=/after= (wants, NOT requires: node restarts must surface the reconnect overlay, not restart the wallet).";
+    };
+
+    memoryHigh = lib.mkOption {
+      type = lib.types.str;
+      default = "384M";
+      description = "systemd MemoryHigh for bean-wallet.service.";
+    };
+
+    memoryMax = lib.mkOption {
+      type = lib.types.str;
+      default = "512M";
+      description = "systemd MemoryMax for bean-wallet.service.";
+    };
+  };
+
+  # Locked-in default: hot wallets off on mainnet, on elsewhere. An explicit
+  # services.bean-daedalus.noHotWallets setting always wins over this default.
+  config = lib.mkMerge [
+    { services.bean-daedalus.noHotWallets = lib.mkDefault (cfg.network == "mainnet"); }
+
+    (lib.mkIf cfg.enable {
+
+    assertions = [
+      {
+        assertion = cfg.enableLan || cfg.enableTailscale;
+        message = "services.bean-daedalus: enable at least one transport (enableLan or enableTailscale).";
+      }
+      {
+        assertion = !cfg.enableLan || cfg.lanHosts != [ ];
+        message = "services.bean-daedalus.lanHosts must be non-empty when enableLan = true.";
+      }
+      {
+        assertion = !cfg.enableTailscale || cfg.tailscaleFqdn != null;
+        message = "services.bean-daedalus.tailscaleFqdn must be set when enableTailscale = true.";
+      }
+      {
+        assertion = !cfg.enableClientMtls || cfg.clientCaFile != null;
+        message = "services.bean-daedalus.clientCaFile must be set when enableClientMtls = true.";
+      }
+      {
+        assertion = cfg.daedalusWebPackage != null;
+        message = "services.bean-daedalus.daedalusWebPackage must be set (pre-built bundle from daedalus-web.nix).";
+      }
+      {
+        assertion = cfg.beanWalletPackage != null;
+        message = "services.bean-daedalus.beanWalletPackage must be set (off-box bean-wallet package).";
+      }
+    ];
+
+    # --- Identity: three-way UID/group separation ---------------------------
+    # cardano-n2c: group owns /run/cardano-bean/node.socket (0660);
+    # bean-wallet joins it for N2C only. caddy joins bean-wallet so it can
+    # traverse /run/bean-wallet (0750) and connect to http.sock (0660);
+    # /var/lib/bean-wallet stays 0700 bean-wallet:bean-wallet, unreadable by
+    # both cardano-bean and caddy.
+    users.groups.cardano-n2c = { };
+    users.groups.bean-wallet = { };
+    users.users.bean-wallet = {
+      isSystemUser = true;
+      group = "bean-wallet";
+      extraGroups = [ "cardano-n2c" ];
+      home = "/var/lib/bean-wallet";
+      createHome = false;
+      description = "Cardano Bean Wallet daemon";
+    };
+    users.users.caddy.extraGroups = [ "bean-wallet" ];
+
+    # --- bean-wallet daemon (Unix socket only, zero listening TCP ports) ----
+    systemd.services.bean-wallet = {
+      description = "Cardano Bean Wallet (/v2 + Daedalus Web Bridge)";
+      documentation = [ "file:${./README.md}" ];
+      after = [ cfg.nodeServiceName ];
+      # wants, NOT requires: a cardano-bean restart/rebuild must NOT bounce
+      # bean-wallet; the SPA shows its reconnect overlay instead.
+      wants = [ cfg.nodeServiceName ];
+      wantedBy = [ "multi-user.target" ];
+
+      serviceConfig = {
+        User = "bean-wallet";
+        Group = "bean-wallet";
+        StateDirectory = "bean-wallet";
+        StateDirectoryMode = "0700";
+        RuntimeDirectory = "bean-wallet";
+        RuntimeDirectoryMode = "0750";
+
+        ExecStart = lib.concatStringsSep " " (lib.filter (s: s != "") [
+          "${cfg.jdkPackage}/bin/java"
+          "-XX:+UseCompactObjectHeaders"
+          "-XX:+UseSerialGC"
+          "-Xms64m"
+          "-Xmx320m"
+          "-XX:MaxMetaspaceSize=96m"
+          "-XX:ReservedCodeCacheSize=48m"
+          "--enable-native-access=ALL-UNNAMED"
+          "-jar ${beanWalletJar}"
+          "serve"
+          "--unix-socket /run/bean-wallet/http.sock"
+          "--network ${cfg.network}"
+          "--node-socket ${cfg.nodeSocket}"
+          "--node-status-file ${cfg.nodeStatusFile}"
+          "--vault-dir /var/lib/bean-wallet"
+          "--allowed-hosts ${lib.concatStringsSep "," allowedHosts}"
+          (if cfg.noHotWallets then "--no-hot-wallets" else "--allow-hot-wallets")
+          (lib.optionalString cfg.sovereignMode "--sovereign-mode")
+        ]);
+
+        MemoryHigh = cfg.memoryHigh;
+        MemoryMax = cfg.memoryMax;
+        CPUQuota = "150%";
+        Restart = "on-failure";
+        RestartSec = "3s";
+
+        # Hardened sandbox — target: systemd-analyze security exposure <= 2.5.
+        # MemoryDenyWriteExecute is deliberately NOT set: the JIT needs W^X.
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        ProtectKernelLogs = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        LockPersonality = true;
+        RestrictRealtime = true;
+        RestrictNamespaces = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+        CapabilityBoundingSet = "";
+        SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        UMask = "0077";
+        # Sovereign airgap: with no external backfill/metadata fetch the
+        # kernel mathematically forbids outbound TCP/UDP from this process.
+        PrivateNetwork = lib.mkIf cfg.sovereignMode true;
+        RestrictAddressFamilies =
+          if cfg.sovereignMode then [ "AF_UNIX" ]
+          else [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+      };
+    };
+
+    # --- Caddy: TLS termination, strict headers, SPA + Unix-socket proxy ----
+    networking.firewall.allowedTCPPorts = lib.mkIf cfg.enableLan [ 443 ];
+
+    services.caddy = {
+      enable = true;
+      # Strict TLS 1.3 only (global server policy applies to every vhost).
+      globalConfig = ''
+        servers {
+          protocols h1 h2
+          tls_min_version 1.3
+        }
+      '';
+
+      virtualHosts = lib.mkMerge [
+        (lib.mkIf cfg.enableLan {
+          "${lib.concatStringsSep ", " cfg.lanHosts}".extraConfig = ''
+            ${lanTls}
+            ${caddyHeaders}
+            ${caddyRoutes}
+          '';
+        })
+        (lib.mkIf cfg.enableTailscale {
+          "${cfg.tailscaleFqdn}".extraConfig = ''
+            bind tailscale0
+            tls ${tailscaleCertFile} ${tailscaleKeyFile}
+            ${caddyHeaders}
+            ${caddyRoutes}
+          '';
+        })
+      ];
+    };
+
+    systemd.services.caddy = lib.mkMerge [
+      {
+        serviceConfig = {
+          MemoryHigh = "96M";
+          MemoryMax = "160M";
+        };
+      }
+      (lib.mkIf cfg.enableTailscale {
+        after = [ "bean-daedalus-tailscale-cert.service" ];
+        wants = [ "bean-daedalus-tailscale-cert.service" ];
+      })
+    ];
+
+    # Tailscale transport needs tailscaled up and a `tailscale cert` cert
+    # before Caddy starts. Renewal: re-run the oneshot, then restart Caddy
+    # (see README.md).
+    services.tailscale.enable = lib.mkIf cfg.enableTailscale true;
+
+    systemd.services.bean-daedalus-tailscale-cert = lib.mkIf cfg.enableTailscale {
+      description = "Provision Tailscale TLS certificate for Daedalus Web";
+      after = [ "tailscaled.service" ];
+      wants = [ "tailscaled.service" ];
+      before = [ "caddy.service" ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${config.services.tailscale.package}/bin/tailscale cert --cert-file=${tailscaleCertFile} --key-file=${tailscaleKeyFile} ${cfg.tailscaleFqdn}";
+        ExecStartPost = [
+          "${pkgs.coreutils}/bin/chgrp caddy ${tailscaleCertFile} ${tailscaleKeyFile}"
+          "${pkgs.coreutils}/bin/chmod 0640 ${tailscaleCertFile} ${tailscaleKeyFile}"
+        ];
+      };
+    };
+
+    # --- mDNS: advertise the HTTPS Daedalus service on the LAN --------------
+    services.avahi = {
+      enable = true;
+      nssmdns4 = true;
+      publish = {
+        enable = true;
+        addresses = true;
+        userServices = true;
+      };
+      extraServiceFiles.daedalus-web = ''
+        <?xml version="1.0" standalone='no'?>
+        <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+        <service-group>
+          <name>Daedalus on Cardano Bean</name>
+          <service><type>_https._tcp</type><port>443</port></service>
+        </service-group>
+      '';
+    };
+    })
+  ];
+}
+
