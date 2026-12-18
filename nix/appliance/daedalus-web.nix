@@ -14,27 +14,29 @@
   stdenvNoCC,
   brotli ? null,
   gzip ? null,
-  src ? ../../dist/web,
+  distDir ? ../../dist/web,
 }:
 
 stdenvNoCC.mkDerivation {
   pname = "daedalus-web";
   version = "11.3.0";
 
-  inherit src;
+  src = distDir;
   dontUnpack = true;
 
   nativeBuildInputs = lib.optional (brotli != null) brotli ++ lib.optional (gzip != null) gzip;
 
   buildPhase = ''
     runHook preBuild
-    cp -a ${src}/. .
+    mkdir -p work
+    cp -a ${distDir}/. work/
+    chmod -R u+w work
     if command -v brotli >/dev/null 2>&1; then
-      find . -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.wasm' -o -name '*.json' -o -name '*.svg' -o -name '*.txt' \) \
-        -exec brotli -q 11 -k -f {} +
+      find work -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.wasm' -o -name '*.json' -o -name '*.svg' -o -name '*.txt' \) \
+        -exec brotli -q 6 -k -f {} +
     fi
     if command -v gzip >/dev/null 2>&1; then
-      find . -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.wasm' -o -name '*.json' -o -name '*.svg' -o -name '*.txt' \) \
+      find work -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.wasm' -o -name '*.json' -o -name '*.svg' -o -name '*.txt' \) \
         -exec gzip -9 -n -k -f {} +
     fi
     runHook postBuild
@@ -43,7 +45,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out/share/daedalus-web
-    cp -a . $out/share/daedalus-web/
+    cp -a work/. $out/share/daedalus-web/
     runHook postInstall
   '';
 
