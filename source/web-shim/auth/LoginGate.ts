@@ -11,6 +11,9 @@ export type BeanEnv = {
   authRequired?: boolean;
   authenticated?: boolean;
   username?: string;
+  /** Explicit server hint; when undefined, browser WebAuthn support is used. */
+  webauthnAvailable?: boolean;
+  passkeyAvailable?: boolean;
   [key: string]: unknown;
 };
 
@@ -55,6 +58,270 @@ function styleButton(button: HTMLButtonElement, primary: boolean): void {
     `background:${primary ? '#3d6bff' : 'transparent'};color:#fff;` +
     'font-size:14px;cursor:pointer;';
 }
+
+/** Encode bytes as unpadded base64url (WebAuthn wire format). */
+export function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  bytes.forEach((byte) => {
+    binary += String.fromCharCode(byte);
+  });
+  const base64 =
+    typeof btoa === 'function'
+      ? btoa(binary)
+      : Buffer.from(bytes).toString('base64');
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** Decode base64url (padding optional) into bytes. */
+export function base64UrlDecode(input: string): Uint8Array {
+  const base64 = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+  if (typeof atob === 'function') {
+    const binary = atob(padded);
+    return Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+  }
+  return Uint8Array.from(Buffer.from(padded, 'base64'));
+}
+
+export const base64urlEncode = base64UrlEncode;
+export const base64urlDecode = base64UrlDecode;
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer as ArrayBuffer;
+}
+
+function decodeField(value: unknown): unknown {
+  return typeof value === 'string' ? toArrayBuffer(base64UrlDecode(value)) : value;
+}
+
+function decodeCredentialList(value: unknown): unknown {
+  if (!Array.isArray(value)) {
+    return value;
+  }
+  return value.map((item) => {
+    if (item && typeof item === 'object') {
+      const cred = { ...(item as Record<string, unknown>) };
+      if ('id' in cred) {
+        cred.id = decodeField(cred.id);
+      }
+      return cred;
+    }
+    return item;
+  });
+}
+
+/**
+ * Convert a server-issued options object (base64url strings) into the
+ * PublicKeyCredential*Options the browser APIs expect (ArrayBuffers).
+ * Accepts either the options directly or a `{ publicKey: {...} }` wrapper.
+ */
+export function decodeWebAuthnOptions<T extends Record<string, unknown>>(
+  raw: T
+): T {
+  const source = (
+    raw && typeof raw === 'object' && 'publicKey' in raw
+      ? (raw.publicKey as Record<string, unknown>)
+      : raw
+  ) as Record<string, unknown>;
+  const decoded: Record<string, unknown> = { ...source };
+  if ('challenge' in decoded) {
+    decoded.challenge = decodeField(decoded.challenge);
+  }
+  if ('allowCredentials' in decoded) {
+    decoded.allowCredentials = decodeCredentialList(decoded.allowCredentials);
+  }
+  if ('excludeCredentials' in decoded) {
+    decoded.excludeCredentials = decodeCredentialList(
+      decoded.excludeCredentials
+    );
+  }
+  if (
+    decoded.user &&
+    typeof decoded.user === 'object' &&
+    'id' in (decoded.user as Record<string, unknown>)
+  ) {
+    decoded.user = {
+      ...(decoded.user as Record<string, unknown>),
+      id: decodeField((decoded.user as Record<string, unknown>).id),
+    };
+  }
+  return decoded as T;
+}
+
+type CredentialResponseLike = {
+  clientDataJSON?: ArrayBuffer | Uint8Array;
+  attestationObject?: ArrayBuffer | Uint8Array;
+  authenticatorData?: ArrayBuffer | Uint8Array;
+  signature?: ArrayBuffer | Uint8Array;
+  userHandle?: ArrayBuffer | Uint8Array | null;
+  transports?: string[];
+  getPublicKeyAlgorithm?: () => number;
+  toJSON?: () => Record<string, unknown>;
+};
+
+type CredentialLike = {
+  id: string;
+  rawId?: ArrayBuffer | Uint8Array;
+  type: string;
+  response?: CredentialResponseLike;
+  getClientExtensionResults?: () => Record<string, unknown>;
+  toJSON?: () => Record<string, unknown>;
+};
+
+function encodeField(value: unknown): unknown {
+  if (value instanceof ArrayBuffer) {
+    return base64UrlEncode(new Uint8Array(value));
+  }
+  if (ArrayBuffer.isView(value)) {
+    return base64UrlEncode(
+      new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    );
+  }
+  return value === undefined ? undefined : value;
+}
+
+/** Serialize a credential (assertion or attestation) for the bridge API. */
+export function serializeCredential(
+  credential: CredentialLike
+): Record<string, unknown> {
+  if (typeof credential.toJSON === 'function') {
+    return credential.toJSON();
+  }
+  const response: Record<string, unknown> = {};
+  const raw = credential.response;
+  if (raw) {
+    if (typeof raw.toJSON === 'function') {
+      Object.assign(response, raw.toJSON());
+    } else {
+      if (raw.clientDataJSON !== undefined) {
+        response.clientDataJSON = encodeField(raw.clientDataJSON);
+      }
+      if (raw.attestationObject !== undefined) {
+        response.attestationObject = encodeField(raw.attestationObject);
+      }
+      if (raw.authenticatorData !== undefined) {
+        response.authenticatorData = encodeField(raw.authenticatorData);
+      }
+      if (raw.signature !== undefined) {
+        response.signature = encodeField(raw.signature);
+      }
+      if (raw.userHandle !== undefined && raw.userHandle !== null) {
+        response.userHandle = encodeField(raw.userHandle);
+      }
+      if (raw.transports !== undefined) {
+        response.transports = raw.transports;
+      }
+      if (typeof raw.getPublicKeyAlgorithm === 'function') {
+        response.publicKeyAlgorithm = raw.getPublicKeyAlgorithm();
+      }
+    }
+  }
+  const serialized: Record<string, unknown> = {
+    id: credential.id,
+    type: credential.type,
+    response,
+  };
+  if (credential.rawId !== undefined) {
+    serialized.rawId = encodeField(credential.rawId);
+  }
+  if (typeof credential.getClientExtensionResults === 'function') {
+    serialized.clientExtensionResults = credential.getClientExtensionResults();
+  }
+  return serialized;
+}
+
+/**
+ * True when this browser can do WebAuthn: an explicit server hint in
+ * `__BEAN_ENV__` wins, otherwise `navigator.credentials` /
+ * `window.PublicKeyCredential` presence decides.
+ */
+export function isPasskeyAvailable(): boolean {
+  const env = window.__BEAN_ENV__;
+  if (typeof env?.webauthnAvailable === 'boolean') {
+    return env.webauthnAvailable;
+  }
+  if (typeof env?.passkeyAvailable === 'boolean') {
+    return env.passkeyAvailable;
+  }
+  const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+  const hasCredentials = Boolean(
+    nav?.credentials &&
+      (typeof nav.credentials.get === 'function' ||
+        typeof nav.credentials.create === 'function')
+  );
+  const hasPublicKeyCredential =
+    typeof window !== 'undefined' && 'PublicKeyCredential' in window;
+  return hasCredentials || hasPublicKeyCredential;
+}
+
+export const isWebAuthnAvailable = isPasskeyAvailable;
+export const passkeyAvailable = isPasskeyAvailable;
+
+const bridgeHeaders = {
+  'Content-Type': 'application/json',
+  'X-Daedalus-Request': '1',
+} as const;
+
+async function postJson<T = Record<string, unknown>>(
+  url: string,
+  body?: unknown
+): Promise<T> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { ...bridgeHeaders },
+    credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = (await response.json().catch(() => ({}))) as Record<
+    string,
+    unknown
+  >;
+  if (!response.ok) {
+    throw new Error((data.message as string) || 'Request failed');
+  }
+  return data as T;
+}
+
+/** Full Passkey sign-in round trip; resolves with the login response. */
+export async function signInWithPasskey(): Promise<Record<string, unknown>> {
+  const options = await postJson<Record<string, unknown>>(
+    '/api/bridge/webauthn/login-options',
+    {}
+  );
+  const publicKey = decodeWebAuthnOptions(options);
+  const credential = (await navigator.credentials.get({
+    publicKey: publicKey as never,
+  })) as unknown as CredentialLike | null;
+  if (!credential) {
+    throw new Error('Passkey sign-in was cancelled');
+  }
+  return postJson('/api/bridge/webauthn/login', serializeCredential(credential));
+}
+
+export const loginWithPasskey = signInWithPasskey;
+
+/** Full Passkey registration round trip for the signed-in user. */
+export async function registerPasskey(): Promise<Record<string, unknown>> {
+  const options = await postJson<Record<string, unknown>>(
+    '/api/bridge/webauthn/register-options',
+    {}
+  );
+  const publicKey = decodeWebAuthnOptions(options);
+  const credential = (await navigator.credentials.create({
+    publicKey: publicKey as never,
+  })) as unknown as CredentialLike | null;
+  if (!credential) {
+    throw new Error('Passkey registration was cancelled');
+  }
+  return postJson(
+    '/api/bridge/webauthn/register',
+    serializeCredential(credential)
+  );
+}
+
+export const addPasskey = registerPasskey;
 
 export function mountLoginGate(): void {
   if (document.getElementById(OVERLAY_ID)) {
@@ -153,6 +420,41 @@ export function mountLoginGate(): void {
   card.appendChild(title);
   card.appendChild(subtitle);
   card.appendChild(form);
+
+  if (isPasskeyAvailable()) {
+    const passkeyButton = el('button', 'Sign in with Passkey');
+    passkeyButton.type = 'button';
+    passkeyButton.style.cssText =
+      'width:100%;padding:10px 12px;margin-top:12px;border-radius:8px;' +
+      'border:1px solid #2c3550;background:transparent;color:#e8ecf3;' +
+      'font-size:14px;cursor:pointer;';
+    passkeyButton.addEventListener('click', () => {
+      error.style.display = 'none';
+      passkeyButton.disabled = true;
+      const label = passkeyButton.textContent;
+      passkeyButton.textContent = 'Waiting for passkey…';
+      signInWithPasskey()
+        .then((data) => {
+          if (window.__BEAN_ENV__) {
+            window.__BEAN_ENV__.authenticated = true;
+            if (typeof data.username === 'string') {
+              window.__BEAN_ENV__.username = data.username;
+            }
+          }
+          overlay.remove();
+          window.location.reload();
+        })
+        .catch((err: Error) => {
+          error.textContent = err.message;
+          error.style.display = 'block';
+        })
+        .finally(() => {
+          passkeyButton.disabled = false;
+          passkeyButton.textContent = label;
+        });
+    });
+    card.appendChild(passkeyButton);
+  }
   overlay.appendChild(card);
   document.body.appendChild(overlay);
   username.focus();
@@ -185,6 +487,40 @@ export function showUserBadge(): void {
     });
   });
   badge.appendChild(label);
+
+  if (isPasskeyAvailable()) {
+    const feedback = el('span');
+    feedback.style.cssText =
+      'display:none;color:#4ade80;font-size:12px;max-width:220px;';
+    const addPasskeyButton = el('button', 'Add Passkey');
+    addPasskeyButton.style.cssText =
+      'border:1px solid #2c3550;background:transparent;color:#e8ecf3;' +
+      'border-radius:999px;padding:4px 10px;cursor:pointer;font-size:12px;';
+    addPasskeyButton.addEventListener('click', () => {
+      feedback.style.display = 'none';
+      addPasskeyButton.disabled = true;
+      registerPasskey()
+        .then(() => {
+          feedback.textContent = 'Passkey added';
+          feedback.style.color = '#4ade80';
+          feedback.style.display = 'inline';
+        })
+        .catch((err: Error) => {
+          feedback.textContent = err.message;
+          feedback.style.color = '#f87171';
+          feedback.style.display = 'inline';
+        })
+        .finally(() => {
+          addPasskeyButton.disabled = false;
+          window.setTimeout(() => {
+            feedback.style.display = 'none';
+          }, 3000);
+        });
+    });
+    badge.appendChild(feedback);
+    badge.appendChild(addPasskeyButton);
+  }
+
   badge.appendChild(logout);
   document.body.appendChild(badge);
 }

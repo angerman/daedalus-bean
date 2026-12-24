@@ -60,18 +60,31 @@ let
     }
   '';
 
+  # Forward Caddy-verified client cert DN when client mTLS is active; strip any
+  # client-supplied header otherwise so untrusted LAN clients cannot spoof it.
+  mtlsHeaderDirective =
+    if cfg.enableClientMtls then
+      "header_up X-Client-Cert-DN {http.request.tls.client.subject}"
+    else
+      "header_up -X-Client-Cert-DN";
+
   # API routes + SPA fallback, identical for the LAN and Tailscale vhosts.
   caddyRoutes = ''
     handle /api/bridge/events {
       reverse_proxy unix//run/bean-wallet/http.sock {
         flush_interval -1
+        ${mtlsHeaderDirective}
       }
     }
     handle /v2/* {
-      reverse_proxy unix//run/bean-wallet/http.sock
+      reverse_proxy unix//run/bean-wallet/http.sock {
+        ${mtlsHeaderDirective}
+      }
     }
     handle /api/bridge/* {
-      reverse_proxy unix//run/bean-wallet/http.sock
+      reverse_proxy unix//run/bean-wallet/http.sock {
+        ${mtlsHeaderDirective}
+      }
     }
     handle {
       root * ${daedalusWebRoot}
