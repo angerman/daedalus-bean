@@ -2,26 +2,9 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="
-        default-src 'self';
-        script-src 'self' 'unsafe-eval' 'unsafe-inline';
-        style-src 'self' 'unsafe-inline';
-        img-src 'self' data: blob:;
-        font-src 'self' data:;
-        connect-src 'self' ws: wss: https:;
-        object-src 'none';
-        base-uri 'self';
-        frame-ancestors 'none';
-      "
-    >
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Daedalus Web</title>
-    <script>
-      var global = global || window;
-    </script>
-    <!-- Synchronous server bootstrap: defines window.__BEAN_ENV__ before any bundle code runs. -->
+    <title>Daedalus</title>
+    <!-- Synchronous server bootstrap: defines global + window.__BEAN_ENV__ before any bundle code runs. -->
     <script src="/api/bridge/env.js"></script>
   </head>
   <body>
