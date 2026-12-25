@@ -4,6 +4,7 @@ import { ipcRenderer } from './electron-mock';
 import { startSseBridge } from './ipc/webIpcRouter';
 import { mountIfNeeded, showUserBadge } from './auth/LoginGate';
 import { mountSovereignSnapshotBanner } from './ui/SovereignSnapshotBanner';
+import { mountApplianceUpdateBanner } from './ui/ApplianceUpdateBanner';
 
 /**
  * Synchronous browser bootstrap for the Daedalus web SPA. Must be the
@@ -149,6 +150,7 @@ function bootstrap(): void {
   }
   mountIfNeeded();
   mountSovereignSnapshotBanner();
+  mountApplianceUpdateBanner();
 
   window.addEventListener('bean-daedalus-authenticated', () => {
     startSseBridge();

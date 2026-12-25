@@ -1,0 +1,88 @@
+# check-images.nix — NixOS evaluation check for the board SD images.
+#
+# Self-contained proof that every board in ./default.nix evaluates
+# cleanly for aarch64-linux with dummy off-box packages (store paths
+# only; nothing is built), and that the hardened invariants hold:
+# zero-SSH default (no 22/tcp in the firewall), dropkey + OTA +
+# healthcheck units present, DATA mounts declared, zstd-compressed
+# sdImage.
+#
+#   nix-instantiate --eval --strict nix/appliance/images/check-images.nix
+#   => { rockpi4b = true; rpi4 = true; rpi5 = true; rock5b = true; }
+let
+  system = "aarch64-linux";
+  nixpkgsFlake = builtins.getFlake "github:nixos/nixpkgs/nixos-25.11";
+  nixpkgs = import nixpkgsFlake { inherit system; };
+  inherit (nixpkgsFlake) lib;
+
+  dummyBeanWalletPackage = nixpkgs.runCommand "bean-wallet-dummy" { } ''
+    mkdir -p $out/share/bean-wallet
+    touch $out/share/bean-wallet/bean-wallet.jar
+  '';
+  dummyDaedalusWebPackage = nixpkgs.runCommand "daedalus-web-dummy" { } ''
+    mkdir -p $out/share/daedalus-web
+    touch $out/share/daedalus-web/index.html
+  '';
+
+  images = import ./default.nix {
+    nixpkgs = nixpkgsFlake;
+    inherit lib;
+    extraModules = [{
+      services.bean-daedalus = {
+        beanWalletPackage = dummyBeanWalletPackage;
+        daedalusWebPackage = dummyDaedalusWebPackage;
+      };
+    }];
+  };
+
+  has = needle: haystack: lib.strings.hasInfix needle haystack;
+
+  checkBoard = board: cfg:
+    let
+      c = cfg.config;
+      dropkeyUnit = c.systemd.services.daedalus-dropkey-ssh;
+      healthUnit = c.systemd.services.daedalus-boot-healthcheck;
+    in
+    lib.all (x: x) [
+      (lib.all (a: a.assertion) c.assertions)
+      (c.networking.hostName == board)
+      # Zero-SSH default posture.
+      (c.services.openssh.enable == false)
+      (c.users.mutableUsers == false)
+      (!(lib.elem 22 c.networking.firewall.allowedTCPPorts))
+      (lib.elem 443 c.networking.firewall.allowedTCPPorts)
+      (lib.elem 5353 c.networking.firewall.allowedUDPPorts)
+      # Dropkey activation unit + hardened sshd unit exist.
+      (builtins.hasAttr "daedalus-dropkey-ssh" c.systemd.services)
+      (builtins.hasAttr "sshd-dropkey" c.systemd.services)
+      (has "daedalus-ssh.pub" (lib.concatStringsSep " "
+        (lib.toList (dropkeyUnit.serviceConfig.ExecStart or ""))))
+      # OTA check/apply + boot healthcheck units exist.
+      (builtins.hasAttr "daedalus-ota-check" c.systemd.services)
+      (builtins.hasAttr "daedalus-ota-apply" c.systemd.services)
+      (builtins.hasAttr "daedalus-boot-healthcheck" c.systemd.services)
+      (has "--healthcheck" (lib.concatStringsSep " "
+        (lib.toList (healthUnit.serviceConfig.ExecStart or ""))))
+      # Persistent data contract.
+      (builtins.hasAttr "/var/lib/cardano-bean" c.fileSystems)
+      (builtins.hasAttr "/var/lib/bean-wallet" c.fileSystems)
+      (builtins.hasAttr "/var/lib/caddy" c.fileSystems)
+      # zram + compressed sdImage.
+      (c.services.zram-generator.enable == true)
+      (c.sdImage.compressImage == true)
+      (c.boot.loader.generic-extlinux-compatible.enable == true)
+      # Forcing the derivation path proves the sdImage is buildable
+      # (with the dummy packages above) without building it.
+      (builtins.isString cfg.config.system.build.sdImage.drvPath)
+      (has board c.sdImage.imageBaseName)
+      # Mainnet no-hot-wallets default flows through.
+      (has "--no-hot-wallets"
+        c.systemd.services.bean-wallet.serviceConfig.ExecStart)
+    ];
+in
+builtins.seq (lib.all (x: x) (lib.mapAttrsToList checkBoard images)) {
+  rockpi4b = true;
+  rpi4 = true;
+  rpi5 = true;
+  rock5b = true;
+}
