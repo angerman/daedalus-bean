@@ -138,6 +138,11 @@ in
       compressImage = true; # zstd-compressed flashable image
     };
 
+    # Deliberately passwordless: appliance login is the in-app
+    # bean-wallet user gate; recovery is physical-console or the
+    # drop-pubkey SSH flow. Satisfies the NixOS no-login assertion.
+    users.allowNoPasswordLogin = true;
+
     time.timeZone = lib.mkDefault "UTC";
     i18n.defaultLocale = lib.mkDefault "en_US.UTF-8";
   };

@@ -17,7 +17,11 @@
 }:
 
 let
-  sdImageModule = "${nixpkgs}/nixos/modules/installer/sd-card/sd-image.nix";
+  # sd-image-aarch64.nix imports sd-image.nix and sets
+  # sdImage.populateRootCommands (generic-extlinux); plain sd-image.nix
+  # leaves it undefined and the flake-locked nixpkgs fails to evaluate
+  # the image derivation.
+  sdImageModule = "${nixpkgs}/nixos/modules/installer/sd-card/sd-image-aarch64.nix";
 
   mkBoard = board: lib.nixosSystem {
     inherit system;
