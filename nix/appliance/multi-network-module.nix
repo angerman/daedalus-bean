@@ -1,0 +1,303 @@
+# multi-network-module.nix — Multi-network dual-mode NixOS options.
+#
+# Parameterized companion to bean-daedalus-module.nix. Defines
+# services.beanDaedalus.multiNetwork and generates isolated per-network
+# cardano-bean / bean-wallet services, state directories
+# (/var/lib/cardano-bean/<net>, /var/lib/bean-wallet/<net>) and a
+# network-switch policy helper honouring maxConcurrentLocalNodes
+# (default 2 for the 3.7 GiB ROCK Pi 4B; up to 4 on 8 GiB+ boards).
+#
+# Import alongside bean-daedalus-module.nix; the per-network units here
+# are the sovereign full-node units for every enabled network, while
+# bean-daedalus-module.nix keeps serving the active network's wallet
+# over /run/bean-wallet/http.sock. Light-kalxas mode runs no local
+# node: the helper refuses to start beyond the concurrent budget and
+# points at light mode instead.
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.beanDaedalus.multiNetwork;
+
+  networkIds = [ "mainnet" "preprod" "preview" "quantum-dingo" ];
+
+  magics = {
+    mainnet = 764824073;
+    preprod = 1;
+    preview = 2;
+    quantum-dingo = 165;
+  };
+
+  cardanoBeanJar =
+    if cfg.cardanoBeanPackage == null then "/nonexistent/cardano-bean"
+    else "${cfg.cardanoBeanPackage}/bin/cardano-bean";
+  beanWalletJar =
+    if cfg.beanWalletPackage == null then "/nonexistent/bean-wallet.jar"
+    else "${cfg.beanWalletPackage}/share/bean-wallet/bean-wallet.jar";
+
+  kalxasFor = net: cfg.kalxasEndpoints.${net};
+
+  nodeServiceFor = net: "cardano-bean-${net}";
+  walletServiceFor = net: "bean-wallet-${net}";
+
+  # Strict switch-policy helper: refuses to exceed the concurrent-node
+  # budget in full-node mode and falls back to light-kalxas guidance.
+  switchHelper = pkgs.writeShellScriptBin "bean-daedalus-network-switch" ''
+    #!/bin/sh
+    set -eu
+    MAX_CONCURRENT=${toString cfg.maxConcurrentLocalNodes}
+    ACTIVE_DEFAULT=${cfg.activeNetwork}
+    DEFAULT_MODE=${cfg.defaultMode}
+    ENABLED="${lib.concatStringsSep " " cfg.enabledNetworks}"
+    usage() {
+      echo "usage: bean-daedalus-network-switch <network> [--mode full-node|light-kalxas]" >&2
+      echo "enabled networks: $ENABLED (default $ACTIVE_DEFAULT/$DEFAULT_MODE)" >&2
+      exit 2
+    }
+    [ $# -ge 1 ] || usage
+    NET=$1; shift
+    MODE=$DEFAULT_MODE
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --mode) MODE=$2; shift 2 ;;
+        *) usage ;;
+      esac
+    done
+    case " $ENABLED " in
+      *" $NET "*) ;;
+      *) echo "error: network '$NET' is not enabled (enabled: $ENABLED)" >&2; exit 1 ;;
+    esac
+    case "$MODE" in
+      full-node|light-kalxas) ;;
+      *) echo "error: unknown mode '$MODE'" >&2; exit 1 ;;
+    esac
+    if [ "$MODE" = full-node ]; then
+      RUNNING=0
+      for n in $ENABLED; do
+        if systemctl is-active --quiet "cardano-bean-$n.service" 2>/dev/null; then
+          RUNNING=$((RUNNING+1))
+        fi
+      done
+      WANTED_RUNNING=$RUNNING
+      systemctl is-active --quiet "cardano-bean-$NET.service" 2>/dev/null || WANTED_RUNNING=$((RUNNING+1))
+      if [ "$WANTED_RUNNING" -gt "$MAX_CONCURRENT" ]; then
+        echo "error: refusing to run $WANTED_RUNNING full nodes (maxConcurrentLocalNodes=$MAX_CONCURRENT)" >&2
+        echo "hint: switch $NET to light-kalxas mode (zero extra Pi RAM) or stop a running node first" >&2
+        exit 1
+      fi
+      systemctl start "cardano-bean-$NET.service" "bean-wallet-$NET.service"
+    else
+      echo "light-kalxas: $NET served by ${kalxasFor "mainnet"} (no local node started)"
+      systemctl stop "cardano-bean-$NET.service" 2>/dev/null || true
+    fi
+  '';
+
+  networkConfigJson = pkgs.writeText "bean-daedalus-multi-network.json" (lib.generators.toJSON { }
+    {
+      enabledNetworks = cfg.enabledNetworks;
+      activeNetwork = cfg.activeNetwork;
+      defaultMode = cfg.defaultMode;
+      maxConcurrentLocalNodes = cfg.maxConcurrentLocalNodes;
+      kalxasEndpoints = cfg.kalxasEndpoints;
+      quantumDingoFaucetApiBase = cfg.quantumDingoFaucetApiBase;
+      magics = magics;
+    });
+
+  perNetworkNodeService = net: {
+    description = "Cardano Bean full node (${net}, magic ${toString magics.${net}})";
+    after = [ "network.target" ];
+    wantedBy = lib.mkIf (net == cfg.activeNetwork && cfg.defaultMode == "full-node")
+      [ "multi-user.target" ];
+    serviceConfig = {
+      User = "cardano-bean";
+      Group = "cardano-n2c";
+      StateDirectory = "cardano-bean/${net}";
+      StateDirectoryMode = "0700";
+      RuntimeDirectory = "cardano-bean-${net}";
+      RuntimeDirectoryMode = "0750";
+      ExecStart = ''
+        ${cardanoBeanJar} --network ${net} --magic ${toString magics.${net}} \
+          --state-dir /var/lib/cardano-bean/${net} \
+          --socket /run/cardano-bean-${net}/node.socket \
+          --status-file /run/cardano-bean-${net}/status.json
+      '';
+      MemoryHigh = "1200M";
+      MemoryMax = "1600M";
+      Restart = "on-failure";
+      RestartSec = "3s";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      UMask = "0077";
+    };
+  };
+
+  perNetworkWalletService = net: {
+    description = "Cardano Bean Wallet (${net}, /v2 + Daedalus Web Bridge)";
+    after = [ "${nodeServiceFor net}.service" ];
+    wants = [ "${nodeServiceFor net}.service" ];
+    wantedBy = lib.mkIf (net == cfg.activeNetwork) [ "multi-user.target" ];
+    serviceConfig = {
+      User = "bean-wallet";
+      Group = "bean-wallet";
+      StateDirectory = "bean-wallet/${net}";
+      StateDirectoryMode = "0700";
+      RuntimeDirectory = "bean-wallet-${net}";
+      RuntimeDirectoryMode = "0750";
+      ExecStart = lib.concatStringsSep " " (lib.filter (s: s != "") [
+        "${cfg.jdkPackage}/bin/java"
+        "-XX:+UseSerialGC"
+        "-Xms64m"
+        "-Xmx320m"
+        "-jar ${beanWalletJar}"
+        "serve"
+        "--unix-socket /run/bean-wallet-${net}/http.sock"
+        "--network ${net}"
+        "--magic ${toString magics.${net}}"
+        "--node-socket /run/cardano-bean-${net}/node.socket"
+        "--node-status-file /run/cardano-bean-${net}/status.json"
+        "--vault-dir /var/lib/bean-wallet/${net}"
+        "--mode ${cfg.defaultMode}"
+        "--kalxas-base ${kalxasFor net}"
+        (if net == "mainnet" then "--no-hot-wallets" else "--allow-hot-wallets")
+      ]);
+      MemoryHigh = "384M";
+      MemoryMax = "512M";
+      Restart = "on-failure";
+      RestartSec = "3s";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      PrivateDevices = true;
+      CapabilityBoundingSet = "";
+      UMask = "0077";
+    };
+  };
+in
+{
+  options.services.beanDaedalus.multiNetwork = {
+    enable = lib.mkEnableOption "multi-network dual-mode switching (Mainnet/Preprod/Preview/QuantumDingo)";
+
+    enabledNetworks = lib.mkOption {
+      type = lib.types.listOf (lib.types.enum networkIds);
+      default = [ "mainnet" ];
+      description = "Networks the switcher may select. Allowed: mainnet, preprod, preview, quantum-dingo.";
+    };
+
+    activeNetwork = lib.mkOption {
+      type = lib.types.enum networkIds;
+      default = "mainnet";
+      description = "Network active at boot; must be in enabledNetworks.";
+    };
+
+    defaultMode = lib.mkOption {
+      type = lib.types.enum [ "full-node" "light-kalxas" ];
+      default = "full-node";
+      description = "Boot mode: full-node (sovereign local cardano-bean) or light-kalxas (Kalxas read proxy, no local node).";
+    };
+
+    maxConcurrentLocalNodes = lib.mkOption {
+      type = lib.types.int;
+      default = 2;
+      description = ''
+        Max simultaneously running local cardano-bean nodes. Default 2
+        fits the 3.7 GiB ROCK Pi 4B (Mainnet + one local testnet);
+        raise to 4 only on 8 GiB+ boards (e.g. ROCK 5B).
+      '';
+    };
+
+    kalxasEndpoints = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = {
+        mainnet = "https://mainnet.kalxas.rest/api/v1";
+        preprod = "https://preprod.kalxas.rest/api/v1";
+        preview = "https://preview.kalxas.rest/api/v1";
+        quantum-dingo = "https://index.kalxas.com/qd-scan/api/v1";
+      };
+      description = "Per-network Kalxas light-client API bases.";
+    };
+
+    quantumDingoFaucetApiBase = lib.mkOption {
+      type = lib.types.str;
+      default = "https://quantum-dingo.uplc.dev";
+      description = "QuantumDingo faucet/status base (/api/status).";
+    };
+
+    cardanoBeanPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = "Package providing bin/cardano-bean for the per-network node units. Required (non-null) when enable = true in production.";
+    };
+
+    beanWalletPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = "Package providing share/bean-wallet/bean-wallet.jar for the per-network wallet units.";
+    };
+
+    jdkPackage = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.temurin-bin-25;
+      description = "JDK 25 runtime used to launch bean-wallet.jar.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.enabledNetworks != [ ];
+        message = "services.beanDaedalus.multiNetwork.enabledNetworks must be non-empty.";
+      }
+      {
+        assertion = lib.elem cfg.activeNetwork cfg.enabledNetworks;
+        message = "services.beanDaedalus.multiNetwork.activeNetwork (${cfg.activeNetwork}) must be in enabledNetworks.";
+      }
+      {
+        assertion = cfg.maxConcurrentLocalNodes >= 1 && cfg.maxConcurrentLocalNodes <= 4;
+        message = "services.beanDaedalus.multiNetwork.maxConcurrentLocalNodes must be between 1 and 4 (3.7 GiB ROCK Pi 4B default: 2).";
+      }
+      {
+        assertion = lib.all (net: cfg.kalxasEndpoints ? ${net}) networkIds;
+        message = "services.beanDaedalus.multiNetwork.kalxasEndpoints must define all four networks.";
+      }
+    ];
+
+    # --- Identity: cardano-bean and bean-wallet stay under separate UIDs ---
+    users.groups.cardano-n2c = { };
+    users.groups.cardano-bean = { };
+    users.groups.bean-wallet = { };
+    users.users.cardano-bean = {
+      isSystemUser = true;
+      group = "cardano-bean";
+      extraGroups = [ "cardano-n2c" ];
+      home = "/var/lib/cardano-bean";
+      createHome = false;
+      description = "Cardano Bean full node";
+    };
+    users.users.bean-wallet = {
+      isSystemUser = true;
+      group = "bean-wallet";
+      extraGroups = [ "cardano-n2c" ];
+      home = "/var/lib/bean-wallet";
+      createHome = false;
+      description = "Cardano Bean Wallet daemon";
+    };
+
+    # --- Isolated per-network state directories ------------------------------
+    systemd.tmpfiles.rules =
+      lib.flatten (lib.map (net: [
+        "d /var/lib/cardano-bean/${net} 0700 cardano-bean cardano-bean -"
+        "d /var/lib/bean-wallet/${net} 0700 bean-wallet bean-wallet -"
+      ]) cfg.enabledNetworks);
+
+    # --- Isolated per-network node + wallet services -------------------------
+    systemd.services = lib.mergeAttrs
+      (lib.listToAttrs (lib.map (net: lib.nameValuePair (nodeServiceFor net) (perNetworkNodeService net)) cfg.enabledNetworks))
+      (lib.listToAttrs (lib.map (net: lib.nameValuePair (walletServiceFor net) (perNetworkWalletService net)) cfg.enabledNetworks));
+
+    environment.etc."bean-daedalus/multi-network.json".source = networkConfigJson;
+    environment.systemPackages = [ switchHelper ];
+  };
+}
+
