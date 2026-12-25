@@ -63,6 +63,7 @@ in
   imports = [
     ../bean-daedalus-module.nix
     ./zero-ssh-dropkey.nix
+    ./tailscale-onboarding.nix
     ./signed-ota-rollback.nix
   ];
 
@@ -80,6 +81,7 @@ in
       nodeServiceName = lib.mkDefault config.services.bean-daedalus.nodeServiceName;
     };
     services.bean-daedalus-dropkey-sshd.enable = true;
+    services.bean-daedalus-tailscale.enable = true;
 
     # --- Persistent data contract (separate DATA partition) ------------------
     fileSystems."/var/lib/cardano-bean" = {

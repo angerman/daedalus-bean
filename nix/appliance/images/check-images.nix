@@ -63,6 +63,20 @@ let
       (builtins.hasAttr "daedalus-boot-healthcheck" c.systemd.services)
       (has "--healthcheck" (lib.concatStringsSep " "
         (lib.toList (healthUnit.serviceConfig.ExecStart or ""))))
+      # Zero-SSH Tailscale onboarding: tailscaled on (WireGuard UDP
+      # 41641), bootstrap drop-file + weekly cert-renew units present,
+      # 22/tcp still absent, tailscale0 pinned as the trusted iface.
+      (c.services.tailscale.enable == true)
+      (c.services.tailscale.openFirewall == true)
+      (lib.elem 41641 c.networking.firewall.allowedUDPPorts)
+      (builtins.hasAttr "daedalus-tailscale-bootstrap" c.systemd.services)
+      (builtins.hasAttr "daedalus-tailscale-cert-renew" c.systemd.services)
+      (builtins.hasAttr "daedalus-tailscale-cert-renew" c.systemd.timers)
+      (has "daedalus-tailscale.env" (lib.concatStringsSep " "
+        (lib.toList (c.systemd.services.daedalus-tailscale-bootstrap.serviceConfig.ExecStart or ""))))
+      (has "--renew-cert" (lib.concatStringsSep " "
+        (lib.toList (c.systemd.services.daedalus-tailscale-cert-renew.serviceConfig.ExecStart or ""))))
+      (c.networking.firewall.trustedInterfaces == [ "tailscale0" ])
       # Persistent data contract.
       (builtins.hasAttr "/var/lib/cardano-bean" c.fileSystems)
       (builtins.hasAttr "/var/lib/bean-wallet" c.fileSystems)
