@@ -369,6 +369,35 @@ describe('NetworkSwitcher DOM', () => {
     expect(document.getElementById(SWITCHER_ID)).toBeNull();
   });
 
+  it('shows the light-mode Kalxas tip from the env-advertised base', async () => {
+    setEnv({
+      authenticated: true,
+      network: 'quantum-dingo',
+      defaultMode: 'light-kalxas',
+      networks: {
+        'quantum-dingo': { kalxasBase: 'http://127.0.0.1:9/api/v1' },
+      },
+    });
+    global.fetch = jest.fn(async (url: string) => {
+      if (String(url).endsWith('/block/latest')) {
+        return jsonResponse({ slot: 424242, block_no: 777 });
+      }
+      return jsonResponse({ ok: true });
+    }) as unknown as typeof fetch;
+    switcher.mountNetworkSwitcher({ reloadOnSwitch: false });
+    const trigger = document.getElementById(SWITCHER_TRIGGER_ID);
+    if (trigger?.getAttribute('aria-expanded') !== 'true') trigger?.click();
+    await flush();
+    const tip = document.getElementById('bean-daedalus-network-switcher-tip');
+    expect(tip?.textContent).toContain('slot 424242');
+    expect(tip?.textContent).toContain('block 777');
+    expect(tip?.textContent).toContain('synced 100%');
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:9/api/v1/block/latest',
+      expect.objectContaining({ credentials: 'omit' })
+    );
+  });
+
   it('mounting twice is idempotent', () => {
     setEnv({ authenticated: true, network: 'preprod' });
     switcher.mountNetworkSwitcher({ reloadOnSwitch: false });

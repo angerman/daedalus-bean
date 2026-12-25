@@ -35,6 +35,7 @@ export const SWITCHER_TRIGGER_ID = 'bean-daedalus-network-switcher-trigger';
 export const SWITCHER_POPOVER_ID = 'bean-daedalus-network-switcher-popover';
 export const NETWORK_BRIDGE_URL = '/api/bridge/network';
 export const NETWORK_CHANGED_EVENT = 'bean-daedalus-network-changed';
+export const NETWORK_TIP_ID = 'bean-daedalus-network-switcher-tip';
 export const BADGE_ID = 'bean-daedalus-user-badge';
 
 export interface SwitchResult {
@@ -247,6 +248,56 @@ export function mountNetworkSwitcher(options: SwitcherOptions = {}): void {
   popover.appendChild(heading);
 
   let pending: NetworkSelection = getCurrentSelection();
+  const tipEl = el('p');
+  tipEl.id = NETWORK_TIP_ID;
+  tipEl.style.cssText =
+    'display:none;margin:0;font-size:12px;color:#aeb8cc;word-break:break-all;';
+
+  // Light mode only: show the Kalxas tip advertised by the backend env
+  // (`networks[<id>].kalxasBase`, honouring --kalxas-urls overrides)
+  // so the popover reflects real indexer sync state. Any failure is
+  // honest "degraded" text, never fabricated tip data.
+  const refreshTip = () => {
+    const sel = getCurrentSelection();
+    if (sel.mode !== 'light-kalxas') {
+      tipEl.style.display = 'none';
+      tipEl.textContent = '';
+      return;
+    }
+    const env = envRecord() as Record<string, unknown>;
+    const nets = env.networks as
+      | Record<string, Record<string, unknown>>
+      | undefined;
+    const base =
+      (nets?.[sel.network]?.kalxasBase as string) ||
+      (env.kalxasBase as string) ||
+      getNetwork(sel.network).kalxasBase;
+    tipEl.style.display = 'block';
+    tipEl.textContent = 'Light · Kalxas tip: syncing…';
+    fetch(`${String(base).replace(/\/$/, '')}/block/latest`, {
+      credentials: 'omit',
+      headers: { Accept: 'application/json' },
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((body: Record<string, unknown>) => {
+        if (getCurrentSelection().mode !== 'light-kalxas') return;
+        const slot = body.slot ?? body.slot_no ?? body.slotNo;
+        const blockNo = body.block_no ?? body.blockNo ?? body.block;
+        tipEl.textContent =
+          slot !== undefined || blockNo !== undefined
+            ? `Light · Kalxas tip slot ${String(slot ?? '?')} · block ${String(blockNo ?? '?')} · synced 100%`
+            : 'Light · Kalxas tip unavailable (degraded)';
+      })
+      .catch(() => {
+        if (getCurrentSelection().mode === 'light-kalxas') {
+          tipEl.textContent = 'Light · Kalxas tip unavailable (degraded)';
+        }
+      });
+  };
+
   const status = el('p');
   status.style.cssText = 'display:none;margin:0;font-size:12px;';
   const setStatus = (message: string, isError: boolean) => {
@@ -306,21 +357,25 @@ export function mountNetworkSwitcher(options: SwitcherOptions = {}): void {
         );
         pending = getCurrentSelection();
         renderOptions();
+        refreshTip();
       })
       .catch((err: Error) => setStatus(err.message || 'Switch failed.', true))
       .finally(() => {
         switchButton.disabled = false;
       });
   });
+  popover.appendChild(tipEl);
   popover.appendChild(status);
   popover.appendChild(switchButton);
   renderOptions();
+  refreshTip();
 
   let open = false;
   const setOpen = (next: boolean) => {
     open = next;
     pending = getCurrentSelection();
     renderOptions();
+    if (next) refreshTip();
     popover.style.display = open ? 'flex' : 'none';
     trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
   };

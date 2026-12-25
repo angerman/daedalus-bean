@@ -24,6 +24,7 @@ import {
   type Cip30ApprovalRequest,
   type Cip30Method,
 } from '../cip30/Cip30Contract';
+import { renderCip30ApprovalModal } from '../cip30/Cip30ApprovalModal';
 
 export type Cip45Pairing = {
   /** dApp identifier from the QR payload (`dAppIdentifier`). */
@@ -394,4 +395,105 @@ export class Cip45PeerConnect {
     }
     return response;
   }
+}
+
+export type ApplianceCip45Deps = {
+  fetchFn?: typeof fetch;
+};
+
+/**
+ * Appliance-backed CIP-45 peer connect: read methods dispatch to
+ * `/api/cip30/<method>`; signing methods create a real appliance
+ * approval request, render Cip30ApprovalModal bound to it, and only
+ * on approval return the appliance-produced result. Rejection fails
+ * closed with the method's UserDeclined error via handleIncoming.
+ */
+export function createApplianceCip45PeerConnect(
+  deps: ApplianceCip45Deps = {}
+): Cip45PeerConnect {
+  const fetchFn: typeof fetch =
+    deps.fetchFn ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+  const results = new Map<string, unknown>();
+  const headersFor = (origin: string): Record<string, string> => ({
+    'Content-Type': 'application/json',
+    'X-Daedalus-Request': '1',
+    'X-CIP30-DApp-Origin': origin,
+  });
+
+  return new Cip45PeerConnect(createWebRtcTransport(), {
+    onRequest: async (request) => {
+      if (isSigningMethod(request.method)) {
+        const key = String((request as Cip30ApprovalRequest).id ?? '');
+        const result = results.get(key);
+        results.delete(key);
+        return result;
+      }
+      const response = await fetchFn(`/api/cip30/${request.method}`, {
+        method: 'POST',
+        headers: headersFor(request.dAppOrigin),
+        credentials: 'same-origin',
+        body: JSON.stringify(request.params || {}),
+      });
+      const body = (await response.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      if (!response.ok) {
+        const err = (body.error as Record<string, unknown>) || body;
+        throw new Cip30Error(
+          (err.kind as Cip30Error['kind']) || 'APIError',
+          typeof err.code === 'number' ? err.code : -1,
+          (err.info as string) || (body.message as string) || 'CIP-30 request failed'
+        );
+      }
+      return body.result;
+    },
+    onApprove: async (request) => {
+      const createdRes = await fetchFn('/api/cip30/requests', {
+        method: 'POST',
+        headers: headersFor(request.dAppOrigin),
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          method: request.method,
+          dAppOrigin: request.dAppOrigin,
+          params: request.params,
+        }),
+      });
+      if (!createdRes.ok) return false;
+      const createdRaw = (await createdRes.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      const inner = (createdRaw.request as Record<string, unknown>) ?? createdRaw;
+      let created: Cip30ApprovalRequest;
+      try {
+        created = validateApprovalRequest({
+          ...inner,
+          id: (inner.id as string) ?? (createdRaw.id as string) ?? '',
+        });
+      } catch {
+        return false;
+      }
+      const handle = renderCip30ApprovalModal(created, { fetchFn });
+      const resolution = await handle.done;
+      if (resolution.decision !== 'approved') return false;
+      const detailRes = await fetchFn(
+        `/api/cip30/requests/${encodeURIComponent(created.id)}`,
+        {
+          method: 'GET',
+          headers: { 'X-Daedalus-Request': '1' },
+          credentials: 'same-origin',
+        }
+      );
+      const detail = (await detailRes.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      results.set(
+        String(request.id),
+        detail.result ?? (detail.request as Record<string, unknown>)?.result
+      );
+      return true;
+    },
+  });
 }

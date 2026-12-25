@@ -26,6 +26,14 @@ import {
 
 export const CIP30_APPROVAL_MODAL_ID = 'bean-cip30-approval-modal';
 export const CIP30_APPROVAL_TIMEOUT_MS = 180000;
+export const CIP30_PENDING_ENDPOINT = '/api/cip30/pending';
+
+/** Request ids with a modal currently on screen (watcher/CIP-45 dedupe). */
+const activeApprovalIds = new Set<string>();
+
+export function hasActiveApprovalModal(id: string): boolean {
+  return activeApprovalIds.has(id);
+}
 
 export type Cip30SigningTransport = 'ledger' | 'trezor' | 'vault' | 'unknown';
 
@@ -298,6 +306,7 @@ export function renderCip30ApprovalModal(
     if (settled) return;
     settled = true;
     if (timer !== undefined) window.clearTimeout(timer);
+    activeApprovalIds.delete(request.id);
     root.remove();
     resolveDone?.(resolution);
     deps.onResolved?.(resolution);
@@ -361,6 +370,7 @@ export function renderCip30ApprovalModal(
 
   const dispose = () => {
     if (timer !== undefined) window.clearTimeout(timer);
+    activeApprovalIds.delete(request.id);
     root.remove();
   };
 
@@ -379,8 +389,80 @@ export function renderCip30ApprovalModal(
   root.appendChild(card);
 
   if (document.body) document.body.appendChild(root);
+  activeApprovalIds.add(request.id);
 
   return { element: root, done, approve, reject, dispose };
+}
+
+/**
+ * One pending-list poll: render the modal for the first request not
+ * already shown (by this watcher or any other surface). Returns true
+ * when a modal was rendered.
+ */
+export async function showPendingCip30Request(
+  seen: Set<string>,
+  fetchFn: typeof fetch = defaultFetch(),
+  deps: Cip30ApprovalDeps = {}
+): Promise<boolean> {
+  const response = await fetchFn(CIP30_PENDING_ENDPOINT, {
+    method: 'GET',
+    headers: { 'X-Daedalus-Request': '1' },
+    credentials: 'same-origin',
+  });
+  if (!response.ok) return false;
+  const body = (await response.json().catch(() => ({}))) as Record<
+    string,
+    unknown
+  >;
+  const list = (body.pending ?? body.requests ?? []) as unknown[];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    const inner = (record.request as Record<string, unknown>) ?? record;
+    let request: Cip30ApprovalRequest;
+    try {
+      request = validateApprovalRequest({
+        ...inner,
+        id: (inner.id as string) ?? '',
+      });
+    } catch {
+      continue;
+    }
+    if (seen.has(request.id) || activeApprovalIds.has(request.id)) continue;
+    seen.add(request.id);
+    renderCip30ApprovalModal(request, { ...deps, fetchFn });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * SPA watcher: polls the operator pending list and pops the approval
+ * modal in-page for extension/dApp-originated requests, so no second
+ * window is required. Returns a dispose function.
+ */
+let watcherMounted = false;
+
+export function mountCip30Watcher(
+  deps: Cip30ApprovalDeps & { pollMs?: number } = {}
+): () => void {
+  if (watcherMounted) return () => undefined;
+  watcherMounted = true;
+  const fetchFn = deps.fetchFn ?? defaultFetch();
+  const pollMs = deps.pollMs ?? 1500;
+  const seen = new Set<string>();
+  let stopped = false;
+  const tick = () => {
+    if (stopped) return;
+    showPendingCip30Request(seen, fetchFn, deps).catch(() => undefined);
+  };
+  tick();
+  const timer = window.setInterval(tick, pollMs);
+  return () => {
+    stopped = true;
+    watcherMounted = false;
+    window.clearInterval(timer);
+  };
 }
 
 /** Page entry point for `/cip30/approve?req=<id>`. */

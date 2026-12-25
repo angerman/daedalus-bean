@@ -12,11 +12,13 @@ import {
   CIP30_APPROVAL_MODAL_ID,
   parseApprovalRequestId,
   renderCip30ApprovalModal,
+  showPendingCip30Request,
 } from '../cip30/Cip30ApprovalModal';
 import type { Cip30ApprovalRequest } from '../cip30/Cip30Contract';
 import {
   buildCip45PairingUri,
   Cip45PeerConnect,
+  createApplianceCip45PeerConnect,
   parseCip45PairingUri,
   type Cip45Channel,
 } from '../cip45/Cip45PeerConnect';
@@ -548,5 +550,146 @@ describe('Cip45PeerConnect dispatch', () => {
     expect(onDisconnect).toHaveBeenCalledTimes(1);
     peer.revoke();
     expect(peer.getPairing()).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cip30 pending watcher (SPA in-page approval)
+// ---------------------------------------------------------------------------
+
+describe('showPendingCip30Request watcher', () => {
+  it('renders the modal for the first pending request and dedupes by id', async () => {
+    const seen = new Set<string>();
+    const pendingReq = {
+      id: 'watch-1',
+      method: 'signTx',
+      dAppOrigin: 'https://swap.example',
+      network: 'preprod',
+      signingTransport: 'vault',
+      params: { txHex: TX_HEX },
+    };
+    const fetchFn = jest.fn(async (url: string) => {
+      if (String(url).includes('/pending')) {
+        return { ok: true, status: 200, json: async () => ({ pending: [pendingReq] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }) as unknown as jest.Mock;
+    const shown = await showPendingCip30Request(seen, fetchFn as never, {
+      signer: async () => ({}),
+    });
+    expect(shown).toBe(true);
+    expect(document.getElementById(CIP30_APPROVAL_MODAL_ID)).not.toBeNull();
+    expect(document.querySelector('[data-testid="cip30-origin"]')?.textContent).toBe(
+      'https://swap.example'
+    );
+    // Second poll with the same seen set must not stack another modal.
+    const shownAgain = await showPendingCip30Request(seen, fetchFn as never);
+    expect(shownAgain).toBe(false);
+    expect(document.querySelectorAll(`#${CIP30_APPROVAL_MODAL_ID}`)).toHaveLength(1);
+    document.getElementById(CIP30_APPROVAL_MODAL_ID)?.remove();
+  });
+
+  it('returns false on non-ok pending responses', async () => {
+    const fetchFn = jest.fn(async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({}),
+    })) as unknown as jest.Mock;
+    await expect(
+      showPendingCip30Request(new Set(), fetchFn as never)
+    ).resolves.toBe(false);
+    expect(document.getElementById(CIP30_APPROVAL_MODAL_ID)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Appliance CIP-45 factory
+// ---------------------------------------------------------------------------
+
+describe('createApplianceCip45PeerConnect', () => {
+  function applianceFetch() {
+    return jest.fn(async (url: string, _init?: unknown) => {
+      const u = String(url);
+      if (u === '/api/cip30/getNetworkId') {
+        return { ok: true, status: 200, json: async () => ({ result: 0 }) };
+      }
+      if (u === '/api/cip30/requests') {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            id: 'backend-1',
+            method: 'signTx',
+            dAppOrigin: 'https://dapp.example',
+            network: 'preprod',
+            signingTransport: 'vault',
+            params: { txHex: TX_HEX },
+          }),
+        };
+      }
+      if (u.includes('/resolve')) {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (u.includes('/api/cip30/requests/backend-1')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: 'backend-1', status: 'approved', result: 'a1b2c3' }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }) as unknown as jest.Mock;
+  }
+
+  it('dispatches reads to the appliance and signTx through modal approval', async () => {
+    const channel = new FakeChannel();
+    const peer = createApplianceCip45PeerConnect({
+      fetchFn: applianceFetch() as never,
+    });
+    peer.attachChannel(channel, {
+      dAppIdentifier: 'https://dapp.example',
+      tracker: [],
+    });
+
+    const read = await peer.handleIncoming(
+      JSON.stringify({ id: 1, method: 'getNetworkId', params: {} })
+    );
+    expect(read).toMatchObject({ id: 1, result: 0 });
+
+    const signing = peer.handleIncoming(
+      JSON.stringify({ id: 2, method: 'signTx', params: { txHex: TX_HEX } })
+    );
+    // Modal appears bound to the backend-created request.
+    for (let i = 0; i < 20 && !document.getElementById(CIP30_APPROVAL_MODAL_ID); i++) {
+      await flush();
+    }
+    expect(document.getElementById(CIP30_APPROVAL_MODAL_ID)).not.toBeNull();
+    (
+      document.querySelector('[data-testid="cip30-approve"]') as HTMLButtonElement
+    ).click();
+    const signed = await signing;
+    expect(signed).toMatchObject({ id: 2, result: 'a1b2c3' });
+  });
+
+  it('declines signTx when the operator rejects the modal', async () => {
+    const channel = new FakeChannel();
+    const peer = createApplianceCip45PeerConnect({
+      fetchFn: applianceFetch() as never,
+    });
+    peer.attachChannel(channel, {
+      dAppIdentifier: 'https://dapp.example',
+      tracker: [],
+    });
+    const signing = peer.handleIncoming(
+      JSON.stringify({ id: 3, method: 'signTx', params: { txHex: TX_HEX } })
+    );
+    for (let i = 0; i < 20 && !document.getElementById(CIP30_APPROVAL_MODAL_ID); i++) {
+      await flush();
+    }
+    (
+      document.querySelector('[data-testid="cip30-reject"]') as HTMLButtonElement
+    ).click();
+    const declined = await signing;
+    expect(declined.error).toMatchObject({ kind: 'TxSignError', code: 2 });
   });
 });

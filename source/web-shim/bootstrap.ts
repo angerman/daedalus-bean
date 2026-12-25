@@ -5,7 +5,16 @@ import { startSseBridge } from './ipc/webIpcRouter';
 import { mountIfNeeded, showUserBadge } from './auth/LoginGate';
 import { mountSovereignSnapshotBanner } from './ui/SovereignSnapshotBanner';
 import { mountNetworkSwitcher } from './network/NetworkSwitcher';
-import { mountCip30ApprovalPage } from './cip30/Cip30ApprovalModal';
+import {
+  mountCip30ApprovalPage,
+  mountCip30Watcher,
+} from './cip30/Cip30ApprovalModal';
+import {
+  Cip45PeerConnect,
+  buildCip45PairingUri,
+  createApplianceCip45PeerConnect,
+  parseCip45PairingUri,
+} from './cip45/Cip45PeerConnect';
 import { mountApplianceUpdateBanner } from './ui/ApplianceUpdateBanner';
 import { mountTailscaleSetupPanel } from './ui/TailscaleSetupPanel';
 
@@ -154,10 +163,19 @@ function bootstrap(): void {
 
   if (isAuthenticated) {
     startSseBridge();
+    mountCip30Watcher();
     if (env?.authenticated) {
       showUserBadge();
     }
   }
+  // CIP-45 peer-connect surface for extension-free browsers (Safari/iOS):
+  // pairing helpers + appliance-backed peer factory, no keys involved.
+  (window as Window & { __beanCip45?: unknown }).__beanCip45 = {
+    Cip45PeerConnect,
+    buildPairingUri: buildCip45PairingUri,
+    parsePairingUri: parseCip45PairingUri,
+    createAppliancePeerConnect: createApplianceCip45PeerConnect,
+  };
   mountIfNeeded();
   mountSovereignSnapshotBanner();
   mountNetworkSwitcher();
@@ -166,6 +184,7 @@ function bootstrap(): void {
 
   window.addEventListener('bean-daedalus-authenticated', () => {
     startSseBridge();
+    mountCip30Watcher();
   });
 }
 

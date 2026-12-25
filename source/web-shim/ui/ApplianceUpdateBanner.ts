@@ -109,6 +109,17 @@ export function renderApplianceUpdateBanner(status: ApplianceUpdateStatus | null
   const text = el('p', verified ? updateBannerText(status) : unverifiedUpdateText(status));
   text.style.cssText = `margin:0 0 12px;${verified ? '' : 'color:#f87171;'}`;
 
+  const changelog =
+    typeof status.changelog === 'string' && status.changelog.trim() !== ''
+      ? (() => {
+          const line = el('p', status.changelog as string);
+          line.dataset.testid = 'appliance-update-changelog';
+          line.style.cssText =
+            'margin:0 0 12px;font-size:12px;color:#aeb8cc;white-space:pre-wrap;word-break:break-word;';
+          return line;
+        })()
+      : null;
+
   const actions = el('div');
   actions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;';
   const statusLine = el('p');
@@ -181,6 +192,7 @@ export function renderApplianceUpdateBanner(status: ApplianceUpdateStatus | null
   }
 
   banner.appendChild(text);
+  if (changelog) banner.appendChild(changelog);
   banner.appendChild(actions);
   banner.appendChild(statusLine);
   document.body.appendChild(banner);

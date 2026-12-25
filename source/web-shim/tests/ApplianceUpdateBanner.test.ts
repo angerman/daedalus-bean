@@ -77,6 +77,20 @@ describe('rendering', () => {
     expect(findButton('Install & Reboot')).not.toBeNull();
   });
 
+  it('shows the changelog when the status carries one', () => {
+    setEnv({ authenticated: true });
+    expect(
+      banner.renderApplianceUpdateBanner({
+        ...VERIFIED,
+        changelog: 'E2E staged update notes',
+      })
+    ).toBe(true);
+    expect(
+      document.querySelector('[data-testid="appliance-update-changelog"]')
+        ?.textContent
+    ).toContain('E2E staged update notes');
+  });
+
   it('refuses unverified update: warning shown, no install button', () => {
     setEnv({ authenticated: true });
     const shown = banner.renderApplianceUpdateBanner({
