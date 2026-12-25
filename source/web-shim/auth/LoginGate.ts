@@ -465,18 +465,77 @@ export function showUserBadge(): void {
     return;
   }
   const currentUsername = window.__BEAN_ENV__?.username || 'Signed in';
+  const initial = currentUsername.trim().charAt(0).toUpperCase() || 'U';
+
   const badge = el('div');
   badge.id = BADGE_ID;
   badge.style.cssText =
-    'position:fixed;top:12px;right:12px;z-index:8999;display:flex;' +
-    'align-items:center;gap:10px;background:#141720;border:1px solid #263049;' +
-    'border-radius:999px;padding:6px 8px 6px 14px;color:#e8ecf3;' +
+    'position:fixed;bottom:14px;left:22px;z-index:8999;' +
     'font:13px system-ui,-apple-system,"Segoe UI",sans-serif;';
-  const label = el('span', currentUsername);
+
+  const trigger = el('button', initial);
+  trigger.type = 'button';
+  trigger.title = `Account: ${currentUsername}`;
+  trigger.setAttribute('aria-label', `Account menu (${currentUsername})`);
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.style.cssText =
+    'width:38px;height:38px;border-radius:999px;border:1px solid #354266;' +
+    'background:#1a2030;color:#e8ecf3;font-weight:600;font-size:14px;' +
+    'cursor:pointer;display:flex;align-items:center;justify-content:center;' +
+    'box-shadow:0 4px 14px rgba(0,0,0,.4);';
+
+  const menu = el('div');
+  menu.style.cssText =
+    'display:none;position:absolute;bottom:48px;left:0;min-width:190px;' +
+    'background:#141720;border:1px solid #263049;border-radius:10px;' +
+    'padding:10px;color:#e8ecf3;box-shadow:0 10px 30px rgba(0,0,0,.55);' +
+    'flex-direction:column;gap:8px;';
+
+  const label = el('div', currentUsername);
+  label.style.cssText =
+    'font-size:12px;color:#94a3b8;padding:2px 4px 6px;' +
+    'border-bottom:1px solid #263049;word-break:break-word;';
+  menu.appendChild(label);
+
+  const menuBtnStyle =
+    'width:100%;text-align:left;border:1px solid #2c3550;background:#1d2230;' +
+    'color:#e8ecf3;border-radius:6px;padding:6px 10px;cursor:pointer;font-size:12px;';
+
+  if (isPasskeyAvailable()) {
+    const feedback = el('div');
+    feedback.style.cssText =
+      'display:none;color:#4ade80;font-size:12px;padding:2px 4px;';
+    const addPasskeyButton = el('button', 'Add Passkey');
+    addPasskeyButton.type = 'button';
+    addPasskeyButton.style.cssText = menuBtnStyle;
+    addPasskeyButton.addEventListener('click', () => {
+      feedback.style.display = 'none';
+      addPasskeyButton.disabled = true;
+      registerPasskey()
+        .then(() => {
+          feedback.textContent = 'Passkey added';
+          feedback.style.color = '#4ade80';
+          feedback.style.display = 'block';
+        })
+        .catch((err: Error) => {
+          feedback.textContent = err.message;
+          feedback.style.color = '#f87171';
+          feedback.style.display = 'block';
+        })
+        .finally(() => {
+          addPasskeyButton.disabled = false;
+          window.setTimeout(() => {
+            feedback.style.display = 'none';
+          }, 3000);
+        });
+    });
+    menu.appendChild(addPasskeyButton);
+    menu.appendChild(feedback);
+  }
+
   const logout = el('button', 'Log out');
-  logout.style.cssText =
-    'border:1px solid #2c3550;background:transparent;color:#e8ecf3;' +
-    'border-radius:999px;padding:4px 10px;cursor:pointer;font-size:12px;';
+  logout.type = 'button';
+  logout.style.cssText = menuBtnStyle;
   logout.addEventListener('click', () => {
     fetch('/api/bridge/logout', {
       method: 'POST',
@@ -486,42 +545,26 @@ export function showUserBadge(): void {
       window.location.reload();
     });
   });
-  badge.appendChild(label);
+  menu.appendChild(logout);
 
-  if (isPasskeyAvailable()) {
-    const feedback = el('span');
-    feedback.style.cssText =
-      'display:none;color:#4ade80;font-size:12px;max-width:220px;';
-    const addPasskeyButton = el('button', 'Add Passkey');
-    addPasskeyButton.style.cssText =
-      'border:1px solid #2c3550;background:transparent;color:#e8ecf3;' +
-      'border-radius:999px;padding:4px 10px;cursor:pointer;font-size:12px;';
-    addPasskeyButton.addEventListener('click', () => {
-      feedback.style.display = 'none';
-      addPasskeyButton.disabled = true;
-      registerPasskey()
-        .then(() => {
-          feedback.textContent = 'Passkey added';
-          feedback.style.color = '#4ade80';
-          feedback.style.display = 'inline';
-        })
-        .catch((err: Error) => {
-          feedback.textContent = err.message;
-          feedback.style.color = '#f87171';
-          feedback.style.display = 'inline';
-        })
-        .finally(() => {
-          addPasskeyButton.disabled = false;
-          window.setTimeout(() => {
-            feedback.style.display = 'none';
-          }, 3000);
-        });
-    });
-    badge.appendChild(feedback);
-    badge.appendChild(addPasskeyButton);
-  }
+  let open = false;
+  const setOpen = (next: boolean) => {
+    open = next;
+    menu.style.display = open ? 'flex' : 'none';
+    trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  trigger.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setOpen(!open);
+  });
+  document.addEventListener('click', (event) => {
+    if (open && !badge.contains(event.target as Node)) {
+      setOpen(false);
+    }
+  });
 
-  badge.appendChild(logout);
+  badge.appendChild(menu);
+  badge.appendChild(trigger);
   document.body.appendChild(badge);
 }
 
