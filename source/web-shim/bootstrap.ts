@@ -4,6 +4,7 @@ import { ipcRenderer } from './electron-mock';
 import { startSseBridge } from './ipc/webIpcRouter';
 import { mountIfNeeded, showUserBadge } from './auth/LoginGate';
 import { mountSovereignSnapshotBanner } from './ui/SovereignSnapshotBanner';
+import { mountCip30ApprovalPage } from './cip30/Cip30ApprovalModal';
 
 /**
  * Synchronous browser bootstrap for the Daedalus web SPA. Must be the
@@ -111,6 +112,13 @@ function nodeRequestStub(_options?: unknown, cb?: (res: unknown) => void) {
 }
 
 function bootstrap(): void {
+  // CIP-30 origin-bound approval page (`/cip30/approve?req=<id>`): render
+  // the standalone approval modal instead of booting the full Daedalus SPA.
+  if (window.location.pathname === '/cip30/approve') {
+    mountCip30ApprovalPage().catch(() => undefined);
+    return;
+  }
+
   const serverEnv = (window as Window & { __BEAN_ENV__?: object })
     .__BEAN_ENV__ as
     | Partial<Environment> & { buildLabel?: string }

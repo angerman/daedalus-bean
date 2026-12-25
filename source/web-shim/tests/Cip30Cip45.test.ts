@@ -1,0 +1,552 @@
+import {
+  declinedError,
+  formatAda,
+  isCborHex,
+  networkBadge,
+  summarizeTx,
+  validateApprovalRequest,
+  validateCborHex,
+  validateDAppOrigin,
+} from '../cip30/Cip30Contract';
+import {
+  CIP30_APPROVAL_MODAL_ID,
+  parseApprovalRequestId,
+  renderCip30ApprovalModal,
+} from '../cip30/Cip30ApprovalModal';
+import type { Cip30ApprovalRequest } from '../cip30/Cip30Contract';
+import {
+  buildCip45PairingUri,
+  Cip45PeerConnect,
+  parseCip45PairingUri,
+  type Cip45Channel,
+} from '../cip45/Cip45PeerConnect';
+
+const TX_HEX = '84a300d8182588393989185820' + 'ab'.repeat(32);
+const SCRIPT_HASH = 'cd'.repeat(28);
+
+function signTxRequest(
+  overrides: Partial<Cip30ApprovalRequest> = {}
+): Cip30ApprovalRequest {
+  return {
+    id: 'req-123',
+    method: 'signTx',
+    dAppOrigin: 'https://swap.example',
+    network: 'mainnet',
+    signingTransport: 'ledger',
+    params: {
+      txHex: TX_HEX,
+      summary: {
+        adaDeltaLovelace: '-2500000',
+        feeLovelace: '179000',
+        assets: [
+          { policyId: 'ef'.repeat(28), assetName: 'BEAN', quantity: '3' },
+        ],
+        scriptHashes: [SCRIPT_HASH],
+      },
+    },
+    ...overrides,
+  };
+}
+
+function okFetch(): jest.Mock {
+  return jest.fn(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({}),
+  })) as unknown as jest.Mock;
+}
+
+async function flush(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+beforeEach(() => {
+  document.body.innerHTML = '';
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+// ---------------------------------------------------------------------------
+// Cip30Contract
+// ---------------------------------------------------------------------------
+
+describe('Cip30Contract CBOR hex', () => {
+  it('accepts even-length hex with optional 0x prefix', () => {
+    expect(isCborHex('a1b2')).toBe(true);
+    expect(isCborHex('0xA1B2')).toBe(true);
+    expect(validateCborHex('0xA1B2', 'txHex')).toBe('a1b2');
+  });
+
+  it('rejects odd-length, non-hex, and empty values as InvalidRequest (-4)', () => {
+    expect(isCborHex('abc')).toBe(false);
+    expect(isCborHex('zz')).toBe(false);
+    expect(isCborHex('')).toBe(false);
+    expect(isCborHex(undefined)).toBe(false);
+    try {
+      validateCborHex('abc', 'txHex');
+      throw new Error('should have thrown');
+    } catch (err) {
+      expect(err).toMatchObject({ kind: 'APIError', code: -4 });
+    }
+  });
+});
+
+describe('Cip30Contract origins and errors', () => {
+  it('requires https dApp origins (http only for localhost)', () => {
+    expect(validateDAppOrigin('https://swap.example')).toBe(
+      'https://swap.example'
+    );
+    expect(validateDAppOrigin('http://localhost:3000')).toBe(
+      'http://localhost:3000'
+    );
+    expect(() => validateDAppOrigin('http://swap.example')).toThrow(/https/);
+    expect(() => validateDAppOrigin('not a url')).toThrow();
+  });
+
+  it('maps declined errors to the CIP-30 kinds and codes', () => {
+    expect(declinedError('signTx').toPayload()).toMatchObject({
+      kind: 'TxSignError',
+      code: 2,
+    });
+    expect(declinedError('signData').toPayload()).toMatchObject({
+      kind: 'DataSignError',
+      code: 2,
+    });
+    expect(declinedError('submitTx').toPayload()).toMatchObject({
+      kind: 'TxSendError',
+      code: 2,
+    });
+    expect(declinedError('enable').toPayload()).toMatchObject({
+      kind: 'APIError',
+      code: -3,
+    });
+  });
+});
+
+describe('Cip30Contract formatting', () => {
+  it('formats lovelace as ADA including negatives and fractions', () => {
+    expect(formatAda('0')).toBe('0 ADA');
+    expect(formatAda('1000000')).toBe('1 ADA');
+    expect(formatAda('2500000')).toBe('2.5 ADA');
+    expect(formatAda('-2500000')).toBe('-2.5 ADA');
+    expect(formatAda('179000')).toBe('0.179 ADA');
+    expect(formatAda('1')).toBe('0.000001 ADA');
+  });
+
+  it('badges networks with a mainnet warning', () => {
+    expect(networkBadge('mainnet')).toMatchObject({
+      label: 'MAINNET',
+      networkId: 1,
+      warning: true,
+      tone: 'danger',
+    });
+    expect(networkBadge(1).label).toBe('MAINNET');
+    expect(networkBadge('preprod')).toMatchObject({
+      label: 'PREPROD',
+      networkId: 0,
+      warning: false,
+    });
+    expect(networkBadge('preview').label).toBe('PREVIEW');
+    expect(networkBadge('quantum-dingo')).toMatchObject({
+      label: 'QUANTUM-DINGO',
+      tone: 'warning',
+    });
+  });
+
+  it('summarizes ADA delta, fee, assets, and script hashes', () => {
+    const lines = summarizeTx({
+      adaDeltaLovelace: '-2500000',
+      feeLovelace: '179000',
+      assets: [{ policyId: 'ef'.repeat(28), assetName: 'BEAN', quantity: '3' }],
+      scriptHashes: [SCRIPT_HASH],
+    });
+    expect(lines[0]).toContain('-2.5 ADA');
+    expect(lines[1]).toContain('0.179 ADA');
+    expect(lines[2]).toContain('3 ×');
+    expect(lines[2]).toContain('BEAN');
+    expect(lines[3]).toContain(SCRIPT_HASH);
+  });
+});
+
+describe('validateApprovalRequest', () => {
+  it('accepts a well-formed signTx request', () => {
+    const req = validateApprovalRequest(signTxRequest());
+    expect(req.method).toBe('signTx');
+    expect(req.dAppOrigin).toBe('https://swap.example');
+  });
+
+  it('rejects read methods, bad origins, and malformed CBOR', () => {
+    expect(() =>
+      validateApprovalRequest({
+        id: 'r',
+        method: 'getBalance',
+        dAppOrigin: 'https://x.example',
+        params: {},
+      })
+    ).toThrow(/signing method/);
+    expect(() =>
+      validateApprovalRequest({
+        id: 'r',
+        method: 'signTx',
+        dAppOrigin: 'http://x.example',
+        params: { txHex: TX_HEX },
+      })
+    ).toThrow(/https/);
+    let cborError: unknown;
+    try {
+      validateApprovalRequest({
+        id: 'r',
+        method: 'signTx',
+        dAppOrigin: 'https://x.example',
+        params: { txHex: 'xyz' },
+      });
+    } catch (err) {
+      cborError = err;
+    }
+    expect(cborError).toMatchObject({ kind: 'APIError', code: -4 });
+    expect(() =>
+      validateApprovalRequest({
+        method: 'signTx',
+        dAppOrigin: 'https://x.example',
+        params: { txHex: TX_HEX },
+      })
+    ).toThrow(/id/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cip30ApprovalModal
+// ---------------------------------------------------------------------------
+
+describe('Cip30ApprovalModal rendering', () => {
+  it('shows origin, MAINNET warning badge, ADA delta, fee, script hash, and transport', () => {
+    const handle = renderCip30ApprovalModal(signTxRequest(), {
+      fetchFn: okFetch() as never,
+      signer: async () => ({}),
+    });
+    const el = document.getElementById(CIP30_APPROVAL_MODAL_ID);
+    expect(el).not.toBeNull();
+    expect(el?.textContent).toContain('https://swap.example');
+    const badge = el?.querySelector('[data-testid="cip30-network"]');
+    expect(badge?.textContent).toBe('MAINNET');
+    expect(badge?.getAttribute('data-tone')).toBe('danger');
+    expect(el?.textContent).toContain('-2.5 ADA');
+    expect(el?.textContent).toContain('0.179 ADA');
+    expect(el?.textContent).toContain('BEAN');
+    expect(
+      el?.querySelector('[data-testid="cip30-script-hashes"]')?.textContent
+    ).toContain(SCRIPT_HASH);
+    expect(
+      el?.querySelector('[data-testid="cip30-transport"]')?.textContent
+    ).toContain('WebHID Ledger');
+    // CSP-safe: no inline handlers or script elements inside the modal.
+    expect(el?.querySelector('script')).toBeNull();
+    el?.querySelectorAll('*').forEach((node) => {
+      expect(
+        node.getAttributeNames().filter((name) => name.startsWith('on'))
+      ).toEqual([]);
+    });
+    handle.dispose();
+  });
+
+  it('labels preprod requests without the mainnet warning', () => {
+    const handle = renderCip30ApprovalModal(
+      signTxRequest({ network: 'preprod', signingTransport: 'vault' }),
+      { fetchFn: okFetch() as never, signer: async () => ({}) }
+    );
+    const badge = document.querySelector('[data-testid="cip30-network"]');
+    expect(badge?.textContent).toBe('PREPROD');
+    expect(badge?.getAttribute('data-tone')).toBe('neutral');
+    expect(
+      document.querySelector('[data-testid="cip30-transport"]')?.textContent
+    ).toContain('Testnet Vault');
+    handle.dispose();
+  });
+});
+
+describe('Cip30ApprovalModal decisions', () => {
+  it('approve signs via the injected signer and posts the resolution with the CSRF header', async () => {
+    const fetchFn = okFetch();
+    const signer = jest.fn(async () => ({ witnessCborHex: 'a1b2' }));
+    const handle = renderCip30ApprovalModal(signTxRequest(), {
+      fetchFn: fetchFn as never,
+      signer,
+    });
+    (
+      document.querySelector(
+        '[data-testid="cip30-approve"]'
+      ) as HTMLButtonElement
+    ).click();
+    await flush();
+    expect(signer).toHaveBeenCalledTimes(1);
+    const resolution = await handle.done;
+    expect(resolution).toMatchObject({
+      decision: 'approved',
+      witness: { witnessCborHex: 'a1b2' },
+    });
+    expect(fetchFn).toHaveBeenCalledWith(
+      '/api/cip30/requests/req-123/resolve',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: expect.objectContaining({ 'X-Daedalus-Request': '1' }),
+      })
+    );
+    const body = JSON.parse(
+      (fetchFn.mock.calls[0][1] as { body: string }).body
+    );
+    expect(body.decision).toBe('approved');
+    expect(document.getElementById(CIP30_APPROVAL_MODAL_ID)).toBeNull();
+  });
+
+  it('reject posts a rejected resolution and closes', async () => {
+    const fetchFn = okFetch();
+    const signer = jest.fn(async () => ({}));
+    const handle = renderCip30ApprovalModal(signTxRequest(), {
+      fetchFn: fetchFn as never,
+      signer,
+    });
+    (
+      document.querySelector(
+        '[data-testid="cip30-reject"]'
+      ) as HTMLButtonElement
+    ).click();
+    const resolution = await handle.done;
+    expect(resolution).toMatchObject({ decision: 'rejected' });
+    expect(signer).not.toHaveBeenCalled();
+    expect(fetchFn).toHaveBeenCalledWith(
+      '/api/cip30/requests/req-123/resolve',
+      expect.objectContaining({
+        headers: expect.objectContaining({ 'X-Daedalus-Request': '1' }),
+      })
+    );
+  });
+
+  it('auto-rejects on timeout', async () => {
+    jest.useFakeTimers();
+    try {
+      const fetchFn = okFetch();
+      const handle = renderCip30ApprovalModal(signTxRequest(), {
+        fetchFn: fetchFn as never,
+        signer: async () => ({}),
+        timeoutMs: 1000,
+      });
+      const promise = handle.done;
+      jest.advanceTimersByTime(1000);
+      // Flush microtasks under fake timers.
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      const resolution = await promise;
+      expect(resolution).toMatchObject({
+        decision: 'rejected',
+        reason: 'Approval timed out',
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('parses the req id from the approval URL', () => {
+    expect(parseApprovalRequestId('?req=abc-1')).toBe('abc-1');
+    expect(parseApprovalRequestId('?other=1')).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cip45PeerConnect
+// ---------------------------------------------------------------------------
+
+class FakeChannel implements Cip45Channel {
+  sent: string[] = [];
+  closed = false;
+  private listener: ((data: string) => void) | null = null;
+  send = (data: string): void => {
+    this.sent.push(data);
+  };
+  onMessage = (listener: (data: string) => void): void => {
+    this.listener = listener;
+  };
+  close = (): void => {
+    this.closed = true;
+  };
+  emit = (data: string): void => {
+    this.listener?.(data);
+  };
+}
+
+describe('parseCip45PairingUri', () => {
+  it('parses web+cardano://connect URIs', () => {
+    const pairing = parseCip45PairingUri(
+      'web+cardano://connect?peerId=peer-9&dAppIdentifier=my-dapp&tracker=wss%3A%2F%2Ftracker.example&seed=s3cr3t&pubkey=abcd'
+    );
+    expect(pairing).toMatchObject({
+      dAppIdentifier: 'my-dapp',
+      peerId: 'peer-9',
+      seed: 's3cr3t',
+      pubkey: 'abcd',
+      tracker: ['wss://tracker.example'],
+    });
+  });
+
+  it('parses JSON QR payloads', () => {
+    const pairing = parseCip45PairingUri(
+      JSON.stringify({
+        dAppIdentifier: 'qr-dapp',
+        tracker: ['wss://t1.example', 'wss://t2.example'],
+        pubkey: 'beef',
+      })
+    );
+    expect(pairing.dAppIdentifier).toBe('qr-dapp');
+    expect(pairing.tracker).toEqual(['wss://t1.example', 'wss://t2.example']);
+    expect(pairing.pubkey).toBe('beef');
+  });
+
+  it('round-trips through buildCip45PairingUri', () => {
+    const uri = buildCip45PairingUri({
+      dAppIdentifier: 'round-trip',
+      tracker: ['wss://tracker.example'],
+      seed: 'seed-1',
+    });
+    expect(uri.startsWith('web+cardano://connect?')).toBe(true);
+    const parsed = parseCip45PairingUri(uri);
+    expect(parsed).toMatchObject({
+      dAppIdentifier: 'round-trip',
+      seed: 'seed-1',
+    });
+  });
+
+  it('rejects missing identifiers, bad trackers, and garbage', () => {
+    expect(() =>
+      parseCip45PairingUri('web+cardano://connect?tracker=wss://t.example')
+    ).toThrow(/dAppIdentifier/);
+    expect(() =>
+      parseCip45PairingUri(
+        JSON.stringify({ dAppIdentifier: 'x', tracker: ['ftp://bad'] })
+      )
+    ).toThrow(/tracker/);
+    expect(() => parseCip45PairingUri('https://not-cip45.example')).toThrow(
+      /web\+cardano/
+    );
+    expect(() => parseCip45PairingUri('{not json')).toThrow(/JSON/);
+  });
+});
+
+describe('Cip45PeerConnect dispatch', () => {
+  it('routes read frames straight to the request handler and replies on the channel', async () => {
+    const channel = new FakeChannel();
+    const onRequest = jest.fn(async () => '3000000');
+    const peer = new Cip45PeerConnect(
+      { connect: async () => channel },
+      { onRequest }
+    );
+    await peer.connect(
+      'web+cardano://connect?dAppIdentifier=my-dapp&tracker=wss%3A%2F%2Ft.example'
+    );
+    expect(peer.isConnected).toBe(true);
+
+    const response = await peer.handleIncoming(
+      JSON.stringify({ id: 1, method: 'getBalance', params: {} })
+    );
+    expect(response).toMatchObject({ id: 1, result: '3000000' });
+    expect(onRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ method: 'getBalance', dAppOrigin: 'my-dapp' })
+    );
+    expect(channel.sent).toHaveLength(1);
+    expect(JSON.parse(channel.sent[0])).toMatchObject({
+      id: 1,
+      result: '3000000',
+    });
+  });
+
+  it('fails closed on signing frames without an approval boundary', async () => {
+    const channel = new FakeChannel();
+    const onRequest = jest.fn(async () => 'never');
+    const peer = new Cip45PeerConnect(
+      { connect: async () => channel },
+      { onRequest }
+    );
+    peer.attachChannel(channel, {
+      dAppIdentifier: 'https://dapp.example',
+      tracker: [],
+    });
+
+    const response = await peer.handleIncoming(
+      JSON.stringify({ id: 7, method: 'signTx', params: { txHex: TX_HEX } })
+    );
+    expect(response.error).toMatchObject({ kind: 'TxSignError', code: 2 });
+    expect(onRequest).not.toHaveBeenCalled();
+  });
+
+  it('requires explicit approval before executing a signing frame', async () => {
+    const channel = new FakeChannel();
+    const onRequest = jest.fn(async () => ({ signed: true }));
+    const onApprove = jest.fn(async () => false);
+    const peer = new Cip45PeerConnect(
+      { connect: async () => channel },
+      { onRequest, onApprove }
+    );
+    peer.attachChannel(channel, {
+      dAppIdentifier: 'https://dapp.example',
+      tracker: [],
+    });
+
+    const declined = await peer.handleIncoming(
+      JSON.stringify({ id: 8, method: 'signTx', params: { txHex: TX_HEX } })
+    );
+    expect(declined.error).toMatchObject({ kind: 'TxSignError', code: 2 });
+    expect(onRequest).not.toHaveBeenCalled();
+
+    (onApprove as jest.Mock).mockResolvedValue(true);
+    const approved = await peer.handleIncoming(
+      JSON.stringify({ id: 9, method: 'signTx', params: { txHex: TX_HEX } })
+    );
+    expect(approved).toMatchObject({ id: 9, result: { signed: true } });
+    expect(onRequest).toHaveBeenCalledTimes(1);
+    expect(onApprove).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'signTx',
+        dAppOrigin: 'https://dapp.example',
+      })
+    );
+  });
+
+  it('rejects malformed frames and invalid CBOR with APIError -4', async () => {
+    const channel = new FakeChannel();
+    const peer = new Cip45PeerConnect(
+      { connect: async () => channel },
+      { onRequest: async () => null }
+    );
+    peer.attachChannel(channel);
+    const garbage = await peer.handleIncoming('not json');
+    expect(garbage.error).toMatchObject({ kind: 'APIError', code: -4 });
+    const badHex = await peer.handleIncoming(
+      JSON.stringify({ id: 3, method: 'submitTx', params: { txHex: 'zz' } })
+    );
+    expect(badHex.error).toMatchObject({ kind: 'APIError', code: -4 });
+  });
+
+  it('disconnect is idempotent and revoke forgets the pairing', async () => {
+    const channel = new FakeChannel();
+    const onDisconnect = jest.fn();
+    const peer = new Cip45PeerConnect(
+      { connect: async () => channel },
+      { onRequest: async () => null, onDisconnect }
+    );
+    await peer.connect(
+      JSON.stringify({ dAppIdentifier: 'd', tracker: ['wss://t.example'] })
+    );
+    expect(peer.getPairing()?.dAppIdentifier).toBe('d');
+    peer.disconnect();
+    peer.disconnect();
+    expect(peer.isConnected).toBe(false);
+    expect(channel.closed).toBe(true);
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    peer.revoke();
+    expect(peer.getPairing()).toBeNull();
+  });
+});

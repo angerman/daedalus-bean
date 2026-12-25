@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'self'; style-src 'self'" />
+    <title>Daedalus Bean</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="card">
+      <header class="brand">
+        <img src="icon48.png" alt="" width="32" height="32" />
+        <div>
+          <h1>Daedalus Bean</h1>
+          <p class="tagline">Zero-key CIP-30 bridge</p>
+        </div>
+      </header>
+
+      <p class="note">
+        This extension holds <strong>no keys</strong>. It only remembers your
+        appliance address and which dApps you approved. Signing happens on
+        your ROCK Pi appliance with your hardware wallet.
+      </p>
+
+      <form id="settings-form">
+        <label for="appliance-origin">Appliance HTTPS origin</label>
+        <input
+          id="appliance-origin"
+          type="url"
+          inputmode="url"
+          placeholder="https://bean.local"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        />
+        <label class="checkbox">
+          <input id="allow-localhost" type="checkbox" />
+          <span>Allow http://localhost (explicit dev only)</span>
+        </label>
+        <div class="row">
+          <button id="save-button" type="submit" class="primary">Save</button>
+          <button id="test-button" type="button">Test connection</button>
+        </div>
+        <p id="status" class="status" role="status"></p>
+      </form>
+
+      <section>
+        <h2>Connected dApps</h2>
+        <ul id="approved-origins" class="origins"></ul>
+        <p id="no-origins" class="muted">No dApps approved yet. Approve a dApp from its connect prompt and it will appear here.</p>
+      </section>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>
