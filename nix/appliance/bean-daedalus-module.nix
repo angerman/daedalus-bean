@@ -100,13 +100,18 @@ let
   lanTls =
     if cfg.enableClientMtls then ''
       tls internal {
+        protocols tls1.3
         client_auth {
           mode require_and_verify
           trusted_ca_cert_file ${cfg.clientCaFile}
         }
       }
     ''
-    else "tls internal";
+    else ''
+      tls internal {
+        protocols tls1.3
+      }
+    '';
 
   tailscaleCertFile = "/var/lib/caddy/tailscale.crt";
   tailscaleKeyFile = "/var/lib/caddy/tailscale.key";
@@ -371,26 +376,29 @@ in
 
     services.caddy = {
       enable = true;
-      # Strict TLS 1.3 only (global server policy applies to every vhost).
       globalConfig = ''
         servers {
           protocols h1 h2
-          tls_min_version 1.3
         }
       '';
 
       virtualHosts = lib.mkMerge [
         (lib.mkIf cfg.enableLan {
-          "${lib.concatStringsSep ", " cfg.lanHosts}".extraConfig = ''
-            ${lanTls}
-            ${caddyHeaders}
-            ${caddyRoutes}
-          '';
+          "${builtins.head cfg.lanHosts}" = {
+            serverAliases = builtins.tail cfg.lanHosts;
+            extraConfig = ''
+              ${lanTls}
+              ${caddyHeaders}
+              ${caddyRoutes}
+            '';
+          };
         })
         (lib.mkIf cfg.enableTailscale {
           "${cfg.tailscaleFqdn}".extraConfig = ''
             bind tailscale0
-            tls ${tailscaleCertFile} ${tailscaleKeyFile}
+            tls ${tailscaleCertFile} ${tailscaleKeyFile} {
+              protocols tls1.3
+            }
             ${caddyHeaders}
             ${caddyRoutes}
           '';
