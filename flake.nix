@@ -53,6 +53,15 @@
       systems = supportedSystems;
 
       flake = {
+        # Flashable SD images (nix build .#images.<board>); configurations
+        # require off-box packages via nix/appliance/images/default.nix.
+        images = let
+          boardConfigs = import ./nix/appliance/images/default.nix {
+            nixpkgs = inputs.nixpkgs;
+          };
+        in
+          lib.mapAttrs (_: cfg: cfg.config.system.build.sdImage) boardConfigs;
+
         # Keep internal for backward compatibility and cross-compilation
         internal = import ./nix/internal.nix {inherit inputs;};
 

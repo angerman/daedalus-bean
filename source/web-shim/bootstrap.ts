@@ -6,6 +6,7 @@ import { mountIfNeeded, showUserBadge } from './auth/LoginGate';
 import { mountSovereignSnapshotBanner } from './ui/SovereignSnapshotBanner';
 import { mountNetworkSwitcher } from './network/NetworkSwitcher';
 import { mountCip30ApprovalPage } from './cip30/Cip30ApprovalModal';
+import { mountApplianceUpdateBanner } from './ui/ApplianceUpdateBanner';
 
 /**
  * Synchronous browser bootstrap for the Daedalus web SPA. Must be the
@@ -159,6 +160,7 @@ function bootstrap(): void {
   mountIfNeeded();
   mountSovereignSnapshotBanner();
   mountNetworkSwitcher();
+  mountApplianceUpdateBanner();
 
   window.addEventListener('bean-daedalus-authenticated', () => {
     startSseBridge();

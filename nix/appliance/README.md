@@ -11,6 +11,7 @@ the production appliance module `cardano-bean-rockpi.nix` (infra repo).
 | `daedalus-web.nix` | Pure static derivation: pre-built `dist/web` → `/share/daedalus-web`, optional gzip/brotli precompression. No Node.js/Electron in the runtime closure. |
 | `bean-daedalus-module.nix` | NixOS module `services.bean-daedalus.*`: `bean-wallet` daemon (Unix socket only, hardened sandbox), Caddy TLS 1.3 vhosts (LAN + Tailscale), Avahi `_https._tcp` advertisement. |
 | `bean-oled-wallet-status.py` | Zero-dependency OLED status client: `GET /api/bridge/oled-status` over `/run/bean-wallet/http.sock` → 4-line SSD1306 summary. Aggregate telemetry only — never wallet names, addresses, or balances. Run `--self-test` for its unit tests. |
+| `images/` | Flashable SD images for ROCK Pi 4B / RPi 4 / RPi 5 / ROCK 5B: zero-SSH drop-pubkey activation, signed atomic OTA with boot-count rollback, DATA partition contract. See `images/README.md`. |
 
 ## Wiring it into a host configuration
 
