@@ -160,6 +160,11 @@ let
         "--mode ${cfg.defaultMode}"
         "--kalxas-base ${kalxasFor net}"
         (if net == "mainnet" then "--no-hot-wallets" else "--allow-hot-wallets")
+        "--ota-status-file ${cfg.otaStatusFile}"
+        "--ota-bin ${cfg.otaBin}"
+        "--tailscale-status-file ${cfg.tailscaleStatusFile}"
+        "--tailscale-bin ${cfg.tailscaleBin}"
+        (lib.optionalString (cfg.networkCtlBin != null) "--network-ctl-bin ${cfg.networkCtlBin}")
       ]);
       MemoryHigh = "384M";
       MemoryMax = "512M";
@@ -172,6 +177,14 @@ let
       PrivateDevices = true;
       CapabilityBoundingSet = "";
       UMask = "0077";
+      # Secret-free status reads + helper socket (AF_UNIX) only; the
+      # switch helper's systemctl calls are polkit-gated below, so
+      # NoNewPrivileges=true is preserved here too.
+      ReadOnlyPaths = [
+        "/run/daedalus-ota"
+        "/run/daedalus-tailscale"
+        "/run/daedalus-appliance"
+      ];
     };
   };
 in
@@ -241,6 +254,43 @@ in
       default = pkgs.temurin-bin-25;
       description = "JDK 25 runtime used to launch bean-wallet.jar.";
     };
+
+    otaStatusFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/daedalus-ota/status.json";
+      description = "Secret-free OTA status JSON passed as --ota-status-file to per-network bean-wallet units.";
+    };
+
+    otaBin = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/current-system/sw/bin/daedalus-ota";
+      description = "Unprivileged OTA client wrapper passed as --ota-bin (see bean-daedalus-module appliance helper).";
+    };
+
+    tailscaleStatusFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/daedalus-tailscale/status.json";
+      description = "Secret-free Tailscale status JSON passed as --tailscale-status-file.";
+    };
+
+    tailscaleBin = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/current-system/sw/bin/daedalus-tailscale";
+      description = "Unprivileged Tailscale client wrapper passed as --tailscale-bin.";
+    };
+
+    networkCtlBin = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "/run/current-system/sw/bin/bean-daedalus-network-switch";
+      description = ''
+        Pinned network-switch helper passed as --network-ctl-bin. The
+        switcher validates the network enum + concurrency budget itself;
+        its systemctl start/stop calls run as the bean-wallet user and are
+        authorized by the polkit rule below for the per-network
+        cardano-bean-<net>/bean-wallet-<net> units ONLY (no sudo/setuid,
+        NoNewPrivileges=true preserved). Null omits the flag.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -298,6 +348,30 @@ in
 
     environment.etc."bean-daedalus/multi-network.json".source = networkConfigJson;
     environment.systemPackages = [ switchHelper ];
+
+    # --- Polkit gate for the switch helper -----------------------------------
+    # bean-wallet (NoNewPrivileges=true, no sudo) may start/stop ONLY the
+    # per-network units, and only those four networks. Everything else
+    # (incl. the appliance helper daemon and caddy) stays admin-gated.
+    security.polkit.enable = true;
+    security.polkit.extraConfig = ''
+      polkit.addRule(function(action, subject) {
+        if (subject.user == "bean-wallet" &&
+            action.id == "org.freedesktop.systemd1.manage-units") {
+          var unit = action.lookup("unit");
+          if (unit == "cardano-bean-mainnet.service" ||
+              unit == "cardano-bean-preprod.service" ||
+              unit == "cardano-bean-preview.service" ||
+              unit == "cardano-bean-quantum-dingo.service" ||
+              unit == "bean-wallet-mainnet.service" ||
+              unit == "bean-wallet-preprod.service" ||
+              unit == "bean-wallet-preview.service" ||
+              unit == "bean-wallet-quantum-dingo.service") {
+            return polkit.Result.YES;
+          }
+        }
+      });
+    '';
   };
 }
 

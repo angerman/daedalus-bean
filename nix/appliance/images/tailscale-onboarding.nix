@@ -33,8 +33,25 @@ let
     "--key-file ${lib.escapeShellArg cfg.keyFile}"
   ];
 
-  tailscaleHelper = pkgs.writeShellScriptBin "daedalus-tailscale" ''
+  # Direct (privileged) helper: used by the root bootstrap/renew units and
+  # exec'd ONLY by daedalus-appliance-helper.service (pinned store path).
+  # Deliberately NOT in environment.systemPackages: that name now belongs
+  # to bean-wallet's unprivileged socket client (bean-daedalus-module.nix).
+  tailscaleHelper = pkgs.writeShellScriptBin "daedalus-tailscale-direct" ''
     exec ${python}/bin/python3 ${./scripts/daedalus-tailscale.py} ${commonArgs} "$@"
+  '';
+
+  # After any cert (re)provision: caddy group + 0640 (key never world-
+  # readable) and reload Caddy so the real cert replaces any placeholder.
+  # No-op while unpaired (files absent), so it can never fail a unit.
+  certFinalize = pkgs.writeShellScriptBin "daedalus-tailscale-cert-finalize" ''
+    set -u
+    if [ -f ${lib.escapeShellArg cfg.certFile} ] && [ -f ${lib.escapeShellArg cfg.keyFile} ]; then
+      chgrp caddy ${lib.escapeShellArg cfg.certFile} ${lib.escapeShellArg cfg.keyFile} || true
+      chmod 0640 ${lib.escapeShellArg cfg.certFile} ${lib.escapeShellArg cfg.keyFile} || true
+      ${pkgs.systemd}/bin/systemctl reload caddy.service >/dev/null 2>&1 || true
+    fi
+    exit 0
   '';
 
   hardening = {
@@ -42,6 +59,9 @@ let
     ProtectSystem = "strict";
     ProtectHome = true;
     PrivateTmp = true;
+    # Status JSON is explicitly secret-free: 0755 dir + 0644 file so the
+    # bean-wallet user can always read it (incl. sovereign mode).
+    UMask = "0022";
     RuntimeDirectory = "daedalus-tailscale";
     RuntimeDirectoryMode = "0755";
     ReadWritePaths = [
@@ -114,7 +134,8 @@ in
       serviceConfig = hardening // {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${tailscaleHelper}/bin/daedalus-tailscale --bootstrap-dropfile ${lib.escapeShellArg cfg.dropFile}";
+        ExecStart = "${tailscaleHelper}/bin/daedalus-tailscale-direct --bootstrap-dropfile ${lib.escapeShellArg cfg.dropFile}";
+        ExecStartPost = "${certFinalize}/bin/daedalus-tailscale-cert-finalize";
         ReadWritePaths = hardening.ReadWritePaths ++ [ "/boot/firmware" ];
       };
     };
@@ -126,7 +147,8 @@ in
       wants = [ "tailscaled.service" "network-online.target" ];
       serviceConfig = hardening // {
         Type = "oneshot";
-        ExecStart = "${tailscaleHelper}/bin/daedalus-tailscale --renew-cert";
+        ExecStart = "${tailscaleHelper}/bin/daedalus-tailscale-direct --renew-cert";
+        ExecStartPost = "${certFinalize}/bin/daedalus-tailscale-cert-finalize";
       };
     };
 
@@ -140,10 +162,18 @@ in
       };
     };
 
-    # Path B commands are pinned here for bean-wallet's authenticated
-    # /api/appliance/tailscale* endpoints (X-Daedalus-Request: 1):
-    #   daedalus-tailscale --start-login | --connect-authkey (stdin)
-    #   daedalus-tailscale --status | --disconnect
-    environment.systemPackages = [ tailscaleHelper pkgs.tailscale ];
+    # Path B wire-up: bean-wallet execs the unprivileged client
+    # /run/current-system/sw/bin/daedalus-tailscale (bean-daedalus-module),
+    # which forwards --start-login|--connect-authkey(stdin)|--disconnect|
+    # --status to daedalus-appliance-helper.service; the daemon execs the
+    # pinned direct helper below. bean-wallet itself never runs this code.
+    services.bean-daedalus.applianceHelper = {
+      tailscaleDirectBin = lib.mkDefault "${tailscaleHelper}/bin/daedalus-tailscale-direct";
+      tailscaleFinalizeBin = lib.mkDefault "${certFinalize}/bin/daedalus-tailscale-cert-finalize";
+    };
+    services.bean-daedalus.tailscaleStatusFile = lib.mkDefault cfg.statusFile;
+    services.bean-daedalus.tailscaleBin = lib.mkDefault "/run/current-system/sw/bin/daedalus-tailscale";
+
+    environment.systemPackages = [ pkgs.tailscale ];
   };
 }

@@ -15,7 +15,13 @@
 #   * sovereign mode: bean-wallet kernel-airgapped (PrivateNetwork +
 #     AF_UNIX only) — no outbound network from the wallet process;
 #   * strict CSP / no CORS / HSTS; Host+Origin+CSRF checks stay in
-#     bean-wallet itself (see --allowed-hosts below).
+#     bean-wallet itself (see --allowed-hosts below);
+#   * privileged appliance actions (Tailscale pairing, OTA apply) run
+#     ONLY in the root daedalus-appliance-helper daemon over a pinned
+#     AF_UNIX socket: bean-wallet keeps NoNewPrivileges=true (even in
+#     sovereign PrivateNetwork mode, where AF_UNIX still works) and
+#     execs only the unprivileged client wrappers named by --ota-bin /
+#     --tailscale-bin. Zero setuid, zero sudo, zero shell.
 { config, lib, pkgs, ... }:
 
 let
@@ -86,6 +92,19 @@ let
         ${mtlsHeaderDirective}
       }
     }
+    # Appliance control (Tailscale pairing / OTA status+apply). Bean-wallet
+    # itself enforces auth + X-Daedalus-Request: 1 + exact approved-origin
+    # CORS on /api/cip30/*; Caddy adds no CORS headers anywhere.
+    handle /api/appliance/* {
+      reverse_proxy unix//run/bean-wallet/http.sock {
+        ${mtlsHeaderDirective}
+      }
+    }
+    handle /api/cip30/* {
+      reverse_proxy unix//run/bean-wallet/http.sock {
+        ${mtlsHeaderDirective}
+      }
+    }
     handle {
       root * ${daedalusWebRoot}
       try_files {path} /index.html
@@ -115,15 +134,150 @@ let
 
   tailscaleCertFile = "/var/lib/caddy/tailscale.crt";
   tailscaleKeyFile = "/var/lib/caddy/tailscale.key";
+
+  python = pkgs.python3.withPackages (_: [ ]);
+  helperSocket = cfg.applianceHelper.socketPath;
+
+  # Unprivileged clients bean-wallet execs via --tailscale-bin/--ota-bin.
+  # They only translate the pinned CLI shape into one allowlisted socket
+  # request; all privileged work happens in the root daemon below.
+  tailscaleClient = pkgs.writeShellScriptBin "daedalus-tailscale" ''
+    exec ${python}/bin/python3 ${./daedalus-appliance-helper.py} client \
+      --kind tailscale --socket ${lib.escapeShellArg helperSocket} -- "$@"
+  '';
+  otaClient = pkgs.writeShellScriptBin "daedalus-ota" ''
+    exec ${python}/bin/python3 ${./daedalus-appliance-helper.py} client \
+      --kind ota --socket ${lib.escapeShellArg helperSocket} -- "$@"
+  '';
+
+  # Tailscale cert provisioning that can never block Caddy startup:
+  # try the real `tailscale cert`; while unpaired (Option B before
+  # pairing completes) install a self-signed placeholder at the SAME
+  # paths/permissions so the file-based `tls` directive loads. A later
+  # real cert overwrites both files and the finalize step reloads Caddy.
+  tailscaleCertProvision = pkgs.writeShellScriptBin "bean-daedalus-tailscale-certgen" ''
+    set -u
+    cert=${lib.escapeShellArg tailscaleCertFile}
+    key=${lib.escapeShellArg tailscaleKeyFile}
+    mkdir -p "$(dirname "$cert")"
+    if ${config.services.tailscale.package}/bin/tailscale cert \
+         --cert-file="$cert" --key-file="$key" \
+         ${lib.escapeShellArg cfg.tailscaleFqdn}; then
+      :
+    else
+      echo "bean-daedalus: tailscale cert not ready yet; using self-signed placeholder" >&2
+    fi
+    if [ ! -f "$cert" ] || [ ! -f "$key" ]; then
+      ${pkgs.openssl}/bin/openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$key" -out "$cert" -days 30 \
+        -subj "/CN=${cfg.tailscaleFqdn}" >/dev/null 2>&1
+    fi
+    chgrp caddy "$cert" "$key"
+    chmod 0640 "$cert" "$key"
+  '';
 in
 {
   options.services.bean-daedalus = {
     enable = lib.mkEnableOption "the Daedalus web appliance (Caddy + bean-wallet)";
 
     network = lib.mkOption {
-      type = lib.types.enum [ "mainnet" "preprod" "preview" ];
+      type = lib.types.enum [ "mainnet" "preprod" "preview" "quantum-dingo" ];
       default = "mainnet";
       description = "Cardano network bean-wallet serves. Mainnet defaults to --no-hot-wallets (see noHotWallets).";
+    };
+
+    otaStatusFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/daedalus-ota/status.json";
+      description = "Secret-free OTA status JSON passed as --ota-status-file (written by daedalus-ota-check; 0644).";
+    };
+
+    otaBin = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/current-system/sw/bin/daedalus-ota";
+      description = ''
+        Unprivileged client wrapper bean-wallet execs for OTA apply
+        (--apply), passed as --ota-bin. Resolves to the pinned
+        daedalus-appliance-helper client installed by this module; the
+        privileged work runs in daedalus-appliance-helper.service.
+      '';
+    };
+
+    tailscaleStatusFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/daedalus-tailscale/status.json";
+      description = "Secret-free Tailscale status JSON passed as --tailscale-status-file (0644).";
+    };
+
+    tailscaleBin = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/current-system/sw/bin/daedalus-tailscale";
+      description = ''
+        Unprivileged client wrapper bean-wallet execs for Tailscale
+        pairing (--start-login/--connect-authkey/--disconnect/--status),
+        passed as --tailscale-bin. Privileged work runs in
+        daedalus-appliance-helper.service (NoNewPrivileges preserved).
+      '';
+    };
+
+    networkCtlBin = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Optional pinned network-switch helper passed as --network-ctl-bin
+        (e.g. /run/current-system/sw/bin/bean-daedalus-network-switch from
+        multi-network-module.nix, gated by polkit to bean-wallet for the
+        per-network cardano-bean/bean-wallet units only). Emitted only
+        when non-null.
+      '';
+    };
+
+    applianceHelper = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Root Unix-socket helper daemon (daedalus-appliance-helper.service)
+          executing only the pinned direct helpers below. Disable only on
+          single-user rigs where bean-wallet never invokes /api/appliance/*.
+        '';
+      };
+
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/daedalus-appliance/helper.sock";
+        description = "Helper socket (0660 root:bean-wallet, peer-uid checked root/bean-wallet).";
+      };
+
+      tailscaleDirectBin = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Pinned direct daedalus-tailscale helper (store path) the daemon
+          execs. Set by tailscale-onboarding.nix; null = tailscale actions
+          fail closed ("not configured") while status-file reads still work.
+        '';
+      };
+
+      otaDirectBin = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Pinned direct daedalus-ota helper (store path, Nix-baked
+          manifest/pubkeys/version) the daemon execs for --apply. Set by
+          signed-ota-rollback.nix; null = OTA apply fails closed.
+        '';
+      };
+
+      tailscaleFinalizeBin = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Pinned cert-finalize script (chgrp caddy + chmod 0640 + Caddy
+          reload) run by the daemon after a successful tailscale action.
+          Set by tailscale-onboarding.nix.
+        '';
+      };
     };
 
     noHotWallets = lib.mkOption {
@@ -142,6 +296,9 @@ in
         Sovereign airgap for bean-wallet: --sovereign-mode plus systemd
         PrivateNetwork=true and RestrictAddressFamilies=['AF_UNIX'], so the
         kernel forbids every outbound TCP/UDP flow from the wallet process.
+        Appliance-helper socket traffic is AF_UNIX and both status files are
+        plain reads, so sovereign guarantees are unchanged; the root helper
+        daemon (not bean-wallet) performs any network-needing OTA fetch.
       '';
     };
 
@@ -331,6 +488,11 @@ in
           "--allowed-hosts ${lib.concatStringsSep "," allowedHosts}"
           (if cfg.noHotWallets then "--no-hot-wallets" else "--allow-hot-wallets")
           (lib.optionalString cfg.sovereignMode "--sovereign-mode")
+          "--ota-status-file ${cfg.otaStatusFile}"
+          "--ota-bin ${cfg.otaBin}"
+          "--tailscale-status-file ${cfg.tailscaleStatusFile}"
+          "--tailscale-bin ${cfg.tailscaleBin}"
+          (lib.optionalString (cfg.networkCtlBin != null) "--network-ctl-bin ${cfg.networkCtlBin}")
         ]);
 
         MemoryHigh = cfg.memoryHigh;
@@ -368,6 +530,85 @@ in
         RestrictAddressFamilies =
           if cfg.sovereignMode then [ "AF_UNIX" ]
           else [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        # Read (never write) the secret-free status dirs + helper socket dir.
+        # NoNewPrivileges stays true: privilege lives in the root helper
+        # daemon, reached over AF_UNIX — works under PrivateNetwork too.
+        ReadOnlyPaths = [
+          "/run/daedalus-ota"
+          "/run/daedalus-tailscale"
+          "/run/daedalus-appliance"
+        ];
+      };
+    };
+
+    # Status/socket dirs must exist before ProtectSystem=strict binds them.
+    systemd.tmpfiles.rules = [
+      "d /run/daedalus-ota 0755 root root -"
+      "d /run/daedalus-tailscale 0755 root root -"
+      "d /run/daedalus-appliance 0750 root bean-wallet -"
+    ];
+
+    # --- Root appliance helper daemon (the only privileged path) -------------
+    # Runs as root with NoNewPrivileges=true (no escalation needed or
+    # possible), accepts one allowlisted JSON request per connection from
+    # peer uids root/bean-wallet only, and execs the pinned direct helpers
+    # with Nix-baked argv. Client-supplied paths/args/secrets beyond the
+    # authkey (stdin->socket->child-stdin) are rejected fail-closed.
+    environment.systemPackages = [ tailscaleClient otaClient ];
+
+    systemd.services.daedalus-appliance-helper = lib.mkIf cfg.applianceHelper.enable {
+      description = "Daedalus appliance helper (pinned Tailscale/OTA actions over AF_UNIX)";
+      documentation = [ "file:${./README.md}" ];
+      after = [ "systemd-tmpfiles-setup.service" ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = lib.concatStringsSep " " [
+          "${python}/bin/python3"
+          "${./daedalus-appliance-helper.py}"
+          "daemon"
+          "--socket ${lib.escapeShellArg helperSocket}"
+          "--tailscale-bin ${lib.escapeShellArg (if cfg.applianceHelper.tailscaleDirectBin == null then "" else cfg.applianceHelper.tailscaleDirectBin)}"
+          "--ota-bin ${lib.escapeShellArg (if cfg.applianceHelper.otaDirectBin == null then "" else cfg.applianceHelper.otaDirectBin)}"
+          "--ota-status-file ${lib.escapeShellArg cfg.otaStatusFile}"
+          "--tailscale-finalize-bin ${lib.escapeShellArg (if cfg.applianceHelper.tailscaleFinalizeBin == null then "" else cfg.applianceHelper.tailscaleFinalizeBin)}"
+        ];
+        Group = "bean-wallet";
+        RuntimeDirectory = "daedalus-appliance";
+        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryGroup = "bean-wallet";
+        Restart = "on-failure";
+        RestartSec = "3s";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        LockPersonality = true;
+        RestrictRealtime = true;
+        RestrictNamespaces = true;
+        RestrictSUIDSGID = true;
+        CapabilityBoundingSet = "";
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+        UMask = "0117";
+        # The daemon (never bean-wallet) may need the network for the OTA
+        # manifest fetch; tailscale talks to tailscaled over AF_UNIX.
+        PrivateNetwork = false;
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        ReadWritePaths = [
+          "/run/daedalus-appliance"
+          "/run/daedalus-ota"
+          "/run/daedalus-tailscale"
+          "/run/tailscale"
+          "/var/lib/caddy"
+          "/var/lib/daedalus-ota"
+          "/nix"
+          "/boot"
+        ];
       };
     };
 
@@ -433,11 +674,10 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${config.services.tailscale.package}/bin/tailscale cert --cert-file=${tailscaleCertFile} --key-file=${tailscaleKeyFile} ${cfg.tailscaleFqdn}";
-        ExecStartPost = [
-          "${pkgs.coreutils}/bin/chgrp caddy ${tailscaleCertFile} ${tailscaleKeyFile}"
-          "${pkgs.coreutils}/bin/chmod 0640 ${tailscaleCertFile} ${tailscaleKeyFile}"
-        ];
+        # Never blocks Caddy: real `tailscale cert` when paired, else a
+        # self-signed placeholder at the same paths (0640 caddy:caddy).
+        # The LAN `tls internal` vhost serves throughout pre-pairing.
+        ExecStart = "${tailscaleCertProvision}/bin/bean-daedalus-tailscale-certgen";
       };
     };
 

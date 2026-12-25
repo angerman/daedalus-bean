@@ -55,13 +55,12 @@ let
       # Dropkey activation unit + hardened sshd unit exist.
       (builtins.hasAttr "daedalus-dropkey-ssh" c.systemd.services)
       (builtins.hasAttr "sshd-dropkey" c.systemd.services)
-      (has "daedalus-ssh.pub" (lib.concatStringsSep " "
-        (lib.toList (dropkeyUnit.serviceConfig.ExecStart or ""))))
+      (dropkeyUnit.unitConfig.ConditionPathExists == "/boot/firmware/daedalus-ssh.pub")
       # OTA check/apply + boot healthcheck units exist.
       (builtins.hasAttr "daedalus-ota-check" c.systemd.services)
       (builtins.hasAttr "daedalus-ota-apply" c.systemd.services)
       (builtins.hasAttr "daedalus-boot-healthcheck" c.systemd.services)
-      (has "--healthcheck" (lib.concatStringsSep " "
+      (has "daedalus-boot-healthcheck" (lib.concatStringsSep " "
         (lib.toList (healthUnit.serviceConfig.ExecStart or ""))))
       # Zero-SSH Tailscale onboarding: tailscaled on (WireGuard UDP
       # 41641), bootstrap drop-file + weekly cert-renew units present,
@@ -93,8 +92,14 @@ let
       (has "--no-hot-wallets"
         c.systemd.services.bean-wallet.serviceConfig.ExecStart)
     ];
+  # Stage 2 Part 1 integration layer (appliance-integration-test.nix):
+  # helper-daemon wiring, bean-wallet flags, Caddy routes, cert finalize.
+  # Its VM `test` attr is Linux-execution-only and not forced here.
+  integration = import ./appliance-integration-test.nix;
 in
-builtins.seq (lib.all (x: x) (lib.mapAttrsToList checkBoard images)) {
+assert lib.all (x: x) (lib.mapAttrsToList checkBoard (lib.removeAttrs images [ "default" ]));
+assert lib.all (x: x) (lib.attrValues integration.eval);
+{
   rockpi4b = true;
   rpi4 = true;
   rpi5 = true;

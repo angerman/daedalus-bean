@@ -53,6 +53,17 @@ in
       '';
     };
 
+    tailscaleFqdn = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Tailnet FQDN for the Caddy tailscale0 vhost (tailscale.crt/key).
+        Null (default) = LAN tls-internal vhost only; it also serves over
+        tailscale0 pre-pairing, and Caddy never blocks on a missing cert
+        (placeholder + reload-on-provision in bean-daedalus-module).
+      '';
+    };
+
     zramPercent = lib.mkOption {
       type = lib.types.int;
       default = 50;
@@ -74,6 +85,16 @@ in
     services.bean-daedalus = {
       enable = true;
       network = lib.mkDefault "mainnet";
+      # Appliance-helper flag defaults (bean-daedalus-module owns the
+      # daemon + client wrappers; onboarding/OTA modules register their
+      # pinned direct helpers). --network-ctl-bin stays unset unless a
+      # host config imports multi-network-module.nix and sets it.
+      otaStatusFile = lib.mkDefault "/run/daedalus-ota/status.json";
+      otaBin = lib.mkDefault "/run/current-system/sw/bin/daedalus-ota";
+      tailscaleStatusFile = lib.mkDefault "/run/daedalus-tailscale/status.json";
+      tailscaleBin = lib.mkDefault "/run/current-system/sw/bin/daedalus-tailscale";
+      enableTailscale = lib.mkDefault (cfg.tailscaleFqdn != null);
+      tailscaleFqdn = lib.mkDefault cfg.tailscaleFqdn;
     };
     services.bean-daedalus-ota = {
       enable = true;

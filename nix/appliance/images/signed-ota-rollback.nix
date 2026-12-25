@@ -33,10 +33,17 @@ let
     "--signature ${lib.escapeShellArg cfg.signatureUrl}"
     pubkeyArgs
     "--current-version ${lib.escapeShellArg cfg.currentVersion}"
-    "--status-file /run/daedalus-ota/status.json"
+    "--status-file ${lib.escapeShellArg cfg.statusFile}"
     "--state-file /var/lib/daedalus-ota/boot-counter.json"
     "--tries-left ${toString cfg.bootTriesLeft}"
   ]);
+
+  # Pinned direct helper exec'd ONLY by daedalus-appliance-helper.service
+  # for --apply (daemon appends --apply --confirm; manifest/pubkeys/
+  # version are baked here from Nix config, never client-supplied).
+  otaDirectBin = pkgs.writeShellScriptBin "daedalus-ota-direct" ''
+    exec ${otaScript} ${otaCommonArgs} "$@"
+  '';
 
   healthcheckScript = pkgs.writeShellScriptBin "daedalus-boot-healthcheck" ''
     set -u
@@ -125,6 +132,12 @@ in
       description = "Boot-counter tries armed for a newly staged generation.";
     };
 
+    statusFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/daedalus-ota/status.json";
+      description = "Secret-free OTA status JSON for the web UI (0644; bean-wallet reads it via --ota-status-file).";
+    };
+
     checkInterval = lib.mkOption {
       type = lib.types.str;
       default = "daily";
@@ -153,6 +166,8 @@ in
         ExecStart = "${otaScript} --check ${otaCommonArgs}";
         StateDirectory = "daedalus-ota";
         RuntimeDirectory = "daedalus-ota";
+        RuntimeDirectoryMode = "0755";
+        UMask = "0022";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
@@ -181,6 +196,9 @@ in
         Type = "oneshot";
         ExecStart = "${otaScript} --apply --confirm ${otaCommonArgs} --state-file /var/lib/daedalus-ota/boot-counter.json";
         StateDirectory = "daedalus-ota";
+        RuntimeDirectory = "daedalus-ota";
+        RuntimeDirectoryMode = "0755";
+        UMask = "0022";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
@@ -199,6 +217,9 @@ in
         TimeoutStartSec = "${toString (cfg.healthTimeoutSeconds + 30)}s";
         ExecStart = "${healthcheckScript}/bin/daedalus-boot-healthcheck";
         StateDirectory = "daedalus-ota";
+        RuntimeDirectory = "daedalus-ota";
+        RuntimeDirectoryMode = "0755";
+        UMask = "0022";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
@@ -208,6 +229,13 @@ in
     };
 
     environment.systemPackages = [ healthcheckScript ];
+
+    # bean-wallet wire-up: status file + unprivileged client bin flags, and
+    # the pinned direct helper for daedalus-appliance-helper.service.
+    services.bean-daedalus.otaStatusFile = lib.mkDefault cfg.statusFile;
+    services.bean-daedalus.otaBin = lib.mkDefault "/run/current-system/sw/bin/daedalus-ota";
+    services.bean-daedalus.applianceHelper.otaDirectBin =
+      lib.mkDefault "${otaDirectBin}/bin/daedalus-ota-direct";
 
     # Record the baked-in version for --current-version defaulting.
     environment.etc."daedalus-ota/current-version".text = cfg.currentVersion + "\n";

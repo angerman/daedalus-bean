@@ -23,6 +23,14 @@ let
   mkConfig = extra: lib.nixosSystem {
     inherit system;
     modules = [
+
+      {
+        # Satisfy base NixOS assertions (root fs + bootloader) so the
+        # module-assertion predicate below is genuinely true.
+        fileSystems."/".device = "/dev/sda1";
+        boot.loader.grub.devices = [ "/dev/sda" ];
+        system.stateVersion = "25.11";
+      }
       ./multi-network-module.nix
       {
         services.beanDaedalus.multiNetwork = {
@@ -77,6 +85,14 @@ let
     (has "--allow-hot-wallets" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
     (has "index.kalxas.com/qd-scan/api/v1" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
     (has "--mode light-kalxas" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    # Stage 2 Part 1: per-net wallet appliance flags + polkit gate.
+    (has "--ota-status-file /run/daedalus-ota/status.json" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
+    (has "--tailscale-bin /run/current-system/sw/bin/daedalus-tailscale" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
+    (has "--network-ctl-bin /run/current-system/sw/bin/bean-daedalus-network-switch" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
+    ((servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.NoNewPrivileges == true)
+    cfgA.config.security.polkit.enable
+    (has "cardano-bean-quantum-dingo.service" cfgA.config.security.polkit.extraConfig)
+    (has "bean-wallet\" == \"bean-wallet" cfgA.config.security.polkit.extraConfig || has "subject.user == \"bean-wallet\"" cfgA.config.security.polkit.extraConfig)
     # Switch helper + config JSON present.
     (cfgA.config.environment.systemPackages != [ ])
     (builtins.hasAttr "bean-daedalus/multi-network.json" cfgA.config.environment.etc)
@@ -99,8 +115,9 @@ let
     (!has "/var/lib/cardano-bean/preprod" tmpB)
   ];
 in
-builtins.seq (lib.all (x: x) assertionsA)
-  (builtins.seq (lib.all (x: x) assertionsB) {
-    allFourQuantumLight = true;
-    mainnetOnlyDefaults = true;
-  })
+assert lib.all (x: x) assertionsA;
+assert lib.all (x: x) assertionsB;
+{
+  allFourQuantumLight = true;
+  mainnetOnlyDefaults = true;
+}

@@ -8,7 +8,8 @@
 # option defaults, assertions and generated Caddy/systemd config.
 #
 #   nix-instantiate --eval --strict nix/appliance/check-nixos-module.nix
-#   => { preprodTailscaleTrezor = true; mainnetSovereignMtls = true; }
+#   => { preprodTailscaleTrezor = true; mainnetSovereignMtls = true;
+#        quantumDingoNetworkCtl = true; }
 #
 # (a) mainnetSovereignMtls: Mainnet + LAN + client mTLS + Sovereign Mode.
 # (b) preprodTailscaleTrezor: Preprod + LAN + Tailscale + Trezor Connect.
@@ -32,6 +33,14 @@ let
   mkConfig = beanDaedalus: lib.nixosSystem {
     inherit system;
     modules = [
+
+      {
+        # Satisfy base NixOS assertions (root fs + bootloader) so the
+        # module-assertion predicate below is genuinely true.
+        fileSystems."/".device = "/dev/sda1";
+        boot.loader.grub.devices = [ "/dev/sda" ];
+        system.stateVersion = "25.11";
+      }
       ./bean-daedalus-module.nix
       {
         services.bean-daedalus = {
@@ -88,6 +97,20 @@ let
     # mDNS advertises the HTTPS service on the LAN.
     cfgA.config.services.avahi.enable
     (has "_https._tcp" avahiA)
+    # Stage 2 Part 1: appliance flags + routes + helper daemon.
+    (has "--ota-status-file /run/daedalus-ota/status.json" svcA.ExecStart)
+    (has "--ota-bin /run/current-system/sw/bin/daedalus-ota" svcA.ExecStart)
+    (has "--tailscale-status-file /run/daedalus-tailscale/status.json" svcA.ExecStart)
+    (has "--tailscale-bin /run/current-system/sw/bin/daedalus-tailscale" svcA.ExecStart)
+    (!has "--network-ctl-bin" svcA.ExecStart)
+    (has "handle /api/appliance/*" caddyfileA)
+    (has "handle /api/cip30/*" caddyfileA)
+    (svcA.NoNewPrivileges == true)
+    (builtins.hasAttr "daedalus-appliance-helper" cfgA.config.systemd.services)
+    (has "daedalus-appliance-helper.py daemon"
+      cfgA.config.systemd.services.daedalus-appliance-helper.serviceConfig.ExecStart)
+    # Standalone module: no direct helpers registered -> fail closed ("").
+    (has "--tailscale-bin ''" cfgA.config.systemd.services.daedalus-appliance-helper.serviceConfig.ExecStart)
   ];
 
   # (b) Preprod + LAN + Tailscale + Trezor Connect. `noHotWallets` again
@@ -123,11 +146,30 @@ let
     (has "connect.trezor.io" caddyfileB)
     (!has "Access-Control-Allow-Origin" caddyfileB)
   ];
+  # (c) QuantumDingo + network-ctl bin: enum extension + optional flag.
+  cfgC = mkConfig {
+    network = "quantum-dingo";
+    sovereignMode = false;
+    enableLan = true;
+    networkCtlBin = "/run/current-system/sw/bin/bean-daedalus-network-switch";
+  };
+  svcC = cfgC.config.systemd.services.bean-wallet.serviceConfig;
+
+  assertionsC = [
+    (lib.all (a: a.assertion) cfgC.config.assertions)
+    (has "--network quantum-dingo" svcC.ExecStart)
+    (has "--allow-hot-wallets" svcC.ExecStart)
+    (has "--network-ctl-bin /run/current-system/sw/bin/bean-daedalus-network-switch" svcC.ExecStart)
+    (svcC.NoNewPrivileges == true)
+  ];
 in
 # Force every assertion above (and with them the full module evaluation
 # behind each referenced config value) before claiming success.
-builtins.seq (lib.all (x: x) assertionsA)
-  (builtins.seq (lib.all (x: x) assertionsB) {
-    mainnetSovereignMtls = true;
-    preprodTailscaleTrezor = true;
-  })
+assert lib.all (x: x) assertionsA;
+assert lib.all (x: x) assertionsB;
+assert lib.all (x: x) assertionsC;
+{
+  mainnetSovereignMtls = true;
+  preprodTailscaleTrezor = true;
+  quantumDingoNetworkCtl = true;
+}
