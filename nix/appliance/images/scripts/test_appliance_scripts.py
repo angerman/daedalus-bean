@@ -14,6 +14,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import call, patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -263,6 +264,129 @@ class OtaVerifyTest(unittest.TestCase):
             with self.assertRaises(ota.OtaError):
                 ota.apply_update(good_status, raw, artifact=str(artifact),
                                  state_path=f"{tmp}/s.json", dry_run=True)
+
+    def test_apply_stages_boot_generation_and_records_previous(self):
+        raw, sig = signed(make_manifest())
+        good_status = ota.build_status(raw, sig, [PUB], current_version="1.0.0",
+                                       available_ram_mb=8192, now=NOW)
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "staged.txt"
+            prev_file = Path(tmp) / "previous-generation"
+            real_reader = ota._read_current_system
+            ota._read_current_system = lambda: "/nix/store/fake-prev-system"
+            try:
+                state = ota.apply_update(
+                    good_status, raw,
+                    state_path=str(Path(tmp) / "s.json"),
+                    stage_command=f"printf '%s' '{{path}}' > {staged}",
+                    boot_arm_command="true",
+                    reboot_command=None,
+                    previous_generation_path=str(prev_file))
+            finally:
+                ota._read_current_system = real_reader
+            # The custom stage command receives the manifest store path.
+            self.assertEqual(staged.read_text(), json.loads(raw.decode())["nix_store_path"])
+            # Rollback bookkeeping: replaced generation persisted twice.
+            self.assertEqual(state["previousGeneration"], "/nix/store/fake-prev-system")
+            self.assertEqual(prev_file.read_text().strip(), "/nix/store/fake-prev-system")
+
+    def test_installed_generation_selects_candidate_and_rolls_back_after_last_attempt(self):
+        manifest = make_manifest()
+        raw, sig = signed(manifest)
+        status = ota.build_status(raw, sig, [PUB], current_version="1.0.0",
+                                  available_ram_mb=8192, now=NOW)
+        candidate = manifest["nix_store_path"]
+        previous = "/nix/store/" + "b" * 32 + "-nixos-previous"
+        profile = "/nix/var/nix/profiles/system"
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ota, "_read_current_system", return_value=previous) as booted, \
+                patch.object(ota, "_check_system"), \
+                patch.object(ota.subprocess, "check_output", return_value=manifest["sha256"]) as digest, \
+                patch.object(ota.subprocess, "run") as run:
+            state, prev = f"{tmp}/state", f"{tmp}/previous"
+            ota.apply_update(status, raw, state_path=state, previous_generation_path=prev)
+            digest.assert_called_once_with(["nix-hash", "--type", "sha256", candidate], text=True)
+            self.assertEqual(run.call_args_list, [
+                call(["nix-store", "--verify-path", candidate], check=True),
+                call(["nix-env", "--profile", profile, "--set", candidate], check=True),
+                call([candidate + "/bin/switch-to-configuration", "boot"], check=True),
+            ])
+            run.reset_mock()
+            with self.assertRaises(ota.OtaError):
+                ota.apply_update(status, raw, state_path=state, previous_generation_path=prev)
+            # Unrelated boots never consume staged attempts.
+            ota.settle_boot(False, state, prev, "systemctl reboot")
+            run.assert_not_called()
+            booted.return_value = candidate
+            ota.settle_boot(False, state, prev, "systemctl reboot")
+            self.assertEqual(json.loads(Path(state).read_text())["triesLeft"], 1)
+            run.assert_called_once_with("systemctl reboot", shell=True, check=True)
+            run.reset_mock()
+            ota.settle_boot(False, state, prev, "systemctl reboot")
+            self.assertEqual(run.call_args_list, [
+                call(["nix-env", "--profile", profile, "--set", previous], check=True),
+                call([previous + "/bin/switch-to-configuration", "boot"], check=True),
+                call("systemctl reboot", shell=True, check=True),
+            ])
+            self.assertEqual(json.loads(Path(state).read_text())["status"], "rolled-back")
+            self.assertFalse(Path(prev).exists())
+            run.reset_mock()
+            ota.settle_boot(False, state, prev, "systemctl reboot")
+            run.assert_not_called()
+
+    def test_healthy_generation_disarms_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ota, "_read_current_system", return_value="candidate"), \
+                patch.object(ota.subprocess, "run") as run:
+            state, prev = f"{tmp}/state", f"{tmp}/previous"
+            Path(prev).write_text("older")
+            ota.write_status({"status": "staged", "nixStorePath": "candidate", "triesLeft": 1,
+                              "previousGeneration": "older"}, state)
+            ota.settle_boot(True, state, prev, "systemctl reboot")
+            self.assertFalse(Path(prev).exists())
+            self.assertEqual(json.loads(Path(state).read_text())["status"], "healthy")
+            ota.settle_boot(False, state, prev, "systemctl reboot")
+            run.assert_not_called()
+
+    def test_installed_generation_hash_mismatch_does_not_select_boot(self):
+        raw, sig = signed(make_manifest())
+        status = ota.build_status(raw, sig, [PUB], current_version="1.0.0",
+                                  available_ram_mb=8192, now=NOW)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ota, "_read_current_system", return_value="previous"), \
+                patch.object(ota, "_check_system"), \
+                patch.object(ota.subprocess, "check_output", return_value="0" * 64), \
+                patch.object(ota.subprocess, "run") as run:
+            with self.assertRaisesRegex(ota.OtaError, "SHA256 mismatch"):
+                ota.apply_update(status, raw, state_path=f"{tmp}/state",
+                                 previous_generation_path=f"{tmp}/previous")
+            run.assert_called_once_with(["nix-store", "--verify-path", make_manifest()["nix_store_path"]],
+                                        check=True)
+            self.assertFalse(list(Path(tmp).iterdir()))
+
+    def test_apply_cli_healthcheck_skips_empty_node_unit(self):
+        seen = {}
+        real_healthcheck = ota.healthcheck
+
+        def fake(units, **kw):
+            seen["units"] = list(units)
+            return True
+
+        ota.healthcheck = fake
+        try:
+            rc = ota.main(["--healthcheck", "--node-unit=", "--health-timeout", "0"])
+        finally:
+            ota.healthcheck = real_healthcheck
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["units"], ["caddy.service", "bean-wallet.service"])
+
+    def test_healthcheck_runner_failure_is_unhealthy_not_crash(self):
+        # A missing systemctl (or no permission) makes the default runner
+        # report inactive — never raise — so the check fails closed.
+        ok = ota.healthcheck(["missing.service"], health_url="http://127.0.0.1:9/",
+                             timeout_s=0, interval_s=0,
+                             sleep_fn=lambda _s: None)
+        self.assertFalse(ok)
 
     def test_apply_cli_requires_confirm_and_check_never_reboots(self):
         raw, sig = signed(make_manifest())

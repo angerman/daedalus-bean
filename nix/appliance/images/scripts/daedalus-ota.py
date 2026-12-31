@@ -28,7 +28,10 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import ssl
 import subprocess
+import tempfile
 import sys
 import time
 import urllib.request
@@ -39,11 +42,13 @@ __all__ = [
     "parse_pubkey", "parse_version", "compare_versions",
     "validate_manifest", "verify_manifest_signature", "load_json_source",
     "build_status", "write_status", "apply_update", "healthcheck", "main",
-    "DEFAULT_STATUS_PATH", "DEFAULT_MAX_AGE_DAYS",
+    "DEFAULT_STATUS_PATH", "DEFAULT_STATE_PATH", "DEFAULT_PREVIOUS_GENERATION_PATH",
+    "DEFAULT_MAX_AGE_DAYS",
 ]
 
 DEFAULT_STATUS_PATH = "/run/daedalus-ota/status.json"
 DEFAULT_STATE_PATH = "/var/lib/daedalus-ota/boot-counter.json"
+DEFAULT_PREVIOUS_GENERATION_PATH = "/var/lib/daedalus-ota/previous-generation"
 DEFAULT_MAX_AGE_DAYS = 180
 
 _MANIFEST_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -243,7 +248,7 @@ def validate_manifest(manifest) -> dict:
     if not isinstance(manifest["channel"], str) or not manifest["channel"]:
         raise OtaError("manifest channel must be a non-empty string")
     path = manifest["nix_store_path"]
-    if not isinstance(path, str) or not path.startswith("/nix/store/"):
+    if not isinstance(path, str) or not re.fullmatch(r"/nix/store/[0-9a-df-np-sv-z]{32}-[a-zA-Z0-9+._?=-]+", path):
         raise OtaError("manifest nix_store_path must be an absolute /nix/store path")
     if not isinstance(manifest["sha256"], str) or not _MANIFEST_SHA256_RE.match(manifest["sha256"]):
         raise OtaError("manifest sha256 must be 64 lowercase hex chars")
@@ -369,11 +374,24 @@ def write_status(status: dict, path: str = DEFAULT_STATUS_PATH) -> None:
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(status, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, path)
+    # The timer and an operator-triggered apply can write concurrently.
+    fd, tmp = tempfile.mkstemp(dir=directory or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(status, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+        os.replace(tmp, path)
+        dir_fd = os.open(directory or ".", os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _sha256_file(path: str) -> str:
@@ -387,16 +405,86 @@ def _sha256_file(path: str) -> str:
 def _run_template(template: str, **subs: str) -> None:
     cmd = template
     for key, value in subs.items():
-        cmd = cmd.replace("{" + key + "}", value)
+        cmd = cmd.replace("{" + key + "}", shlex.quote(value))
     subprocess.run(cmd, shell=True, check=True)  # noqa: S602 - operator-configured NixOS unit command
+
+
+def _read_current_system() -> str | None:
+    """Use the system actually booted, even after a runtime-only switch."""
+    try:
+        os.stat("/run/booted-system")
+        return os.path.realpath("/run/booted-system")
+    except OSError:
+        return None
+
+
+def _check_system(path: str) -> None:
+    if (not isinstance(path, str) or os.path.dirname(path) != "/nix/store"
+            or os.path.realpath(path) != path
+            or not os.access(path + "/bin/switch-to-configuration", os.X_OK)):
+        raise OtaError("expected an installed NixOS generation")
+
+
+def _select_boot(path: str) -> None:
+    """Update the system GC root and have that generation install its own boot entry."""
+    _check_system(path)
+    subprocess.run(["nix-env", "--profile", "/nix/var/nix/profiles/system", "--set", path],
+                   check=True)
+    subprocess.run([path + "/bin/switch-to-configuration", "boot"], check=True)
+
+
+def _read_pending(state_path: str) -> dict | None:
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except FileNotFoundError:
+        return None
+    return state if state.get("status") == "staged" else None
+
+
+def settle_boot(healthy: bool, state_path: str, previous_generation_path: str,
+                reboot_command: str | None) -> None:
+    """Consume a health attempt only for a boot of the explicitly staged system."""
+    state = _read_pending(state_path)
+    if not state or state["nixStorePath"] != _read_current_system():
+        return
+    if healthy:
+        state["status"] = "healthy"
+    else:
+        remaining = state["triesLeft"]
+        if type(remaining) is not int or remaining < 1:
+            raise OtaError("invalid boot counter")
+        state["triesLeft"] = remaining - 1
+        if not state["triesLeft"]:
+            previous = state["previousGeneration"]
+            with open(previous_generation_path, encoding="ascii") as fh:
+                if not previous or previous == state["nixStorePath"] or fh.read().strip() != previous:
+                    raise OtaError("missing or inconsistent rollback generation")
+            _select_boot(previous)
+            state["status"] = "rolled-back"
+    write_status(state, state_path)
+    if state["status"] != "staged":
+        try:
+            os.unlink(previous_generation_path)
+        except FileNotFoundError:
+            pass
+    if not healthy and reboot_command:
+        _run_template(reboot_command, path=state["nixStorePath"])
 
 
 def apply_update(status: dict, manifest_bytes: bytes, artifact: str | None = None,
                  state_path: str = DEFAULT_STATE_PATH,
                  stage_command: str | None = None, boot_arm_command: str | None = None,
                  reboot_command: str | None = None, tries_left: int = 2,
-                 dry_run: bool = False) -> dict:
-    """Stage a verified update, arm boot counter, reboot. Caller gates confirm."""
+                 dry_run: bool = False,
+                 previous_generation_path: str | None = DEFAULT_PREVIOUS_GENERATION_PATH) -> dict:
+    """Stage a verified update, arm boot counter, record rollback target, reboot.
+
+    The previously booted generation is persisted before staging so the
+    post-boot healthcheck can gate its rollback reboot on a real target
+    (P0-2/P0-3): without a recorded previous generation the appliance
+    must stay up unhealthy, never reboot blindly. Caller gates confirm.
+    """
     if status.get("signatureVerified") is not True or status.get("updateAvailable") is not True:
         raise OtaError(f"refusing to apply unverified/unavailable update: {status.get('error')}")
     manifest = validate_manifest(json.loads(manifest_bytes.decode("utf-8")))
@@ -405,36 +493,63 @@ def apply_update(status: dict, manifest_bytes: bytes, artifact: str | None = Non
         if actual != manifest["sha256"]:
             raise OtaError(f"artifact SHA256 mismatch: {actual} != {manifest['sha256']}")
 
+    if not 1 <= tries_left <= 10:
+        raise OtaError("boot attempts must be between 1 and 10")
+    if _read_pending(state_path):
+        raise OtaError("an update is already staged")
+    previous_generation = _read_current_system()
     state = {
         "version": manifest["version"],
         "nixStorePath": manifest["nix_store_path"],
         "triesLeft": tries_left,
         "status": "staged-dry-run" if dry_run else "staged",
         "stagedAt": datetime.now(timezone.utc).isoformat(),
+        "previousGeneration": previous_generation,
     }
     if dry_run:
-        directory = os.path.dirname(state_path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(state_path, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2, sort_keys=True)
+        write_status(state, state_path)
         return state
 
+    candidate = manifest["nix_store_path"]
     if not stage_command:
-        switch = "/run/current-system/bin/switch-to-configuration"
-        if os.path.exists(switch):
-            stage_command = f"{switch} test {{path}}"
+        if not previous_generation or not previous_generation_path or previous_generation == candidate:
+            raise OtaError("no distinct booted rollback target")
+        _check_system(previous_generation)
+        _check_system(candidate)
+        # Production images consume a pre-installed store object. The signed
+        # digest is its SHA-256 NAR hash, not a hash of the path string.
+        subprocess.run(["nix-store", "--verify-path", candidate], check=True)
+        actual = subprocess.check_output(["nix-hash", "--type", "sha256", candidate],
+                                         text=True).strip()
+        if actual != manifest["sha256"]:
+            raise OtaError("installed NixOS generation SHA256 mismatch")
+
+    if previous_generation_path and previous_generation:
+        try:
+            directory = os.path.dirname(previous_generation_path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(previous_generation_path, "w", encoding="ascii") as fh:
+                fh.write(previous_generation + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            raise OtaError(f"cannot persist previous generation: {exc}") from exc
+
+    # Persist recovery information before changing the system profile.
+    write_status(state, state_path)
+    try:
+        if stage_command:
+            _run_template(stage_command, path=candidate)
         else:
-            raise OtaError("no stage command configured and switch-to-configuration missing")
-    _run_template(stage_command, path=manifest["nix_store_path"])
-    if boot_arm_command:
-        _run_template(boot_arm_command, path=manifest["nix_store_path"],
-                      tries=str(tries_left))
-    directory = os.path.dirname(state_path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2, sort_keys=True)
+            _select_boot(candidate)
+        if boot_arm_command:
+            _run_template(boot_arm_command, path=candidate, tries=str(tries_left))
+    except (subprocess.CalledProcessError, OSError, OtaError):
+        if not stage_command:
+            _select_boot(previous_generation)
+        write_status(dict(state, status="stage-failed"), state_path)
+        raise
     if reboot_command is not None:
         _run_template(reboot_command, path=manifest["nix_store_path"])
     return state
@@ -443,11 +558,19 @@ def apply_update(status: dict, manifest_bytes: bytes, artifact: str | None = Non
 def healthcheck(units: list[str], health_url: str | None = None,
                 timeout_s: float = 90.0, interval_s: float = 2.0,
                 runner=None, fetcher=None, now_fn=time.monotonic,
-                sleep_fn=time.sleep) -> bool:
+                sleep_fn=time.sleep, ca_file: str | None = None) -> bool:
     """Poll units (+ optional HTTPS health URL) until healthy or timeout."""
-    runner = runner or (lambda unit: subprocess.run(
-        ["systemctl", "is-active", "--quiet", unit],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0)
+    def default_runner(unit: str) -> bool:
+        try:
+            return subprocess.run(
+                ["systemctl", "is-active", "--quiet", unit],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            # No systemctl (or no permission): the unit is not verifiably
+            # active, which is unhealthy — never an exception.
+            return False
+
+    runner = runner or default_runner
 
     def fetch_ok() -> bool:
         if not health_url:
@@ -455,10 +578,10 @@ def healthcheck(units: list[str], health_url: str | None = None,
         if fetcher:
             return bool(fetcher(health_url))
         try:
-            import ssl
-            ctx = ssl._create_unverified_context()  # localhost probe vs internal CA
+            ctx = ssl.create_default_context(cafile=ca_file)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
             with urllib.request.urlopen(health_url, timeout=5, context=ctx) as resp:
-                return 200 <= resp.status < 300
+                return resp.status == 200 and resp.geturl() == health_url and resp.read(16).strip() == b"ok"
         except Exception:
             return False
 
@@ -501,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS)
     parser.add_argument("--status-file", default=DEFAULT_STATUS_PATH)
     parser.add_argument("--state-file", default=DEFAULT_STATE_PATH)
+    parser.add_argument("--previous-generation-file", default=DEFAULT_PREVIOUS_GENERATION_PATH,
+                        help="where --apply persists the replaced generation for rollback gating")
     parser.add_argument("--confirm", action="store_true",
                         help="explicit operator confirmation (required for --apply)")
     parser.add_argument("--stage-command")
@@ -509,18 +634,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-reboot", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="verify + write state; no stage/reboot")
     parser.add_argument("--tries-left", type=int, default=2)
-    parser.add_argument("--node-unit", default="cardano-bean-mainnet.service")
-    parser.add_argument("--health-url", default="https://127.0.0.1/healthz")
+    parser.add_argument("--node-unit", default="cardano-bean-mainnet.service",
+                        help="cardano-bean unit the healthcheck requires; empty skips it (light mode)")
+    parser.add_argument("--health-url", default="https://localhost:8443/healthz")
+    parser.add_argument("--health-ca-file", help="CA certificate for the local Caddy probe")
+    parser.add_argument("--settle-boot", action="store_true",
+                        help="consume the staged generation health result and reboot if needed")
     parser.add_argument("--health-timeout", type=float, default=90.0)
     args = parser.parse_args(argv)
 
     if args.healthcheck:
-        ok = healthcheck(["caddy.service", "bean-wallet.service", args.node_unit],
-                         health_url=args.health_url, timeout_s=args.health_timeout)
+        # Light-kalxas mode runs no local node: an empty --node-unit skips
+        # the node requirement instead of failing every boot (P1-4).
+        units = ["caddy.service", "bean-wallet.service"]
+        if args.node_unit:
+            units.append(args.node_unit)
+        ok = healthcheck(units,
+                         health_url=args.health_url, timeout_s=args.health_timeout,
+                         ca_file=args.health_ca_file)
+        if args.settle_boot:
+            try:
+                settle_boot(ok, args.state_file, args.previous_generation_file,
+                            None if args.no_reboot else args.reboot_command)
+            except (OtaError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+                print(f"daedalus-ota: boot settlement failed: {exc}", file=sys.stderr)
+                return 1
         if ok:
             print("daedalus-ota healthcheck: healthy")
             return 0
-        print("daedalus-ota healthcheck: FAILED; boot-counter rollback/reboot required",
+        print("daedalus-ota healthcheck: FAILED",
               file=sys.stderr)
         return 1
 
@@ -566,8 +708,9 @@ def main(argv: list[str] | None = None) -> int:
             state_path=args.state_file, stage_command=args.stage_command,
             boot_arm_command=args.boot_arm_command,
             reboot_command=None if args.no_reboot else args.reboot_command,
-            tries_left=args.tries_left, dry_run=args.dry_run)
-    except (OtaError, subprocess.CalledProcessError, ValueError) as exc:
+            tries_left=args.tries_left, dry_run=args.dry_run,
+            previous_generation_path=args.previous_generation_file)
+    except (OtaError, OSError, subprocess.CalledProcessError, ValueError) as exc:
         print(f"daedalus-ota: apply failed: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(state, indent=2, sort_keys=True))

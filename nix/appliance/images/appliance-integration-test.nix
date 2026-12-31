@@ -135,10 +135,9 @@ let
       };
       services.bean-daedalus-dropkey-sshd.enable = true;
       services.bean-daedalus-tailscale.enable = true;
-      # Dummy jar can never pass the 90s probe; masking only the unit
-      # (its wiring is asserted above + in check-images.nix). Unmasked
-      # it would reboot-loop the VM by design (rollback behaviour).
-      systemd.services.daedalus-boot-healthcheck.enable = false;
+      # Retain the production unit for inspection without scheduling it in this VM.
+      systemd.services.daedalus-boot-healthcheck.wantedBy = lib.mkForce [ ];
+      environment.systemPackages = [ pkgs.dosfstools pkgs.openssh ];
       # VM-test harness sets a root hashedPasswordFile; clear it so the
       # dropkey zero-SSH posture (locked root) wins without conflict.
       users.users.root.hashedPassword = lib.mkForce "!";
@@ -151,7 +150,10 @@ let
     testScript = ''
       start_all()
 
-      with subtests:
+      machine = appliance
+      machine.wait_for_unit("multi-user.target")
+      machine.wait_for_open_port(443)
+      with subtest("Appliance boot, helper and onboarding"):
         # --- Zero-SSH default -------------------------------------------
         machine.fail("systemctl is-active sshd.service")
         machine.fail("systemctl is-active sshd.socket")
@@ -168,11 +170,12 @@ let
         machine.succeed("test -S /run/daedalus-appliance/helper.sock")
         machine.succeed("systemctl cat daedalus-appliance-helper | grep -q daedalus-tailscale-direct")
         machine.succeed("systemctl cat daedalus-appliance-helper | grep -q daedalus-ota-direct")
-        machine.succeed("grep -q -- '--tailscale-bin /run/current-system/sw/bin/daedalus-tailscale' /run/current-system/sw/lib/systemd/system/bean-wallet.service")
-        machine.succeed("grep -q -- '--ota-status-file /run/daedalus-ota/status.json' /run/current-system/sw/lib/systemd/system/bean-wallet.service")
+        machine.succeed("systemctl cat bean-wallet | grep -q -- '--tailscale-bin /run/current-system/sw/bin/daedalus-tailscale'")
+        machine.succeed("systemctl cat bean-wallet | grep -q -- '--ota-status-file /run/daedalus-ota/status.json'")
 
         # --- Drop-pubkey activation ---------------------------------------
-        machine.succeed("mkdir -p /boot/firmware")
+        machine.succeed("mkdir -p /boot/firmware && truncate -s 32M /tmp/fat && mkfs.vfat /tmp/fat")
+        machine.succeed("mount -o loop /tmp/fat /boot/firmware && mountpoint /boot/firmware")
         machine.succeed('ssh-keygen -t ed25519 -N "" -f /root/testkey -q')
         machine.succeed("cp /root/testkey.pub /boot/firmware/daedalus-ssh.pub")
         machine.succeed("systemctl start daedalus-dropkey-ssh")
@@ -201,7 +204,7 @@ let
         machine.succeed("systemctl cat daedalus-boot-healthcheck | grep -q healthcheck")
 
         # --- Sovereign sandbox preserved on bean-wallet -------------------
-        machine.succeed("grep -q 'NoNewPrivileges=yes' /run/current-system/sw/lib/systemd/system/bean-wallet.service")
+        machine.succeed("systemctl show bean-wallet -p NoNewPrivileges | grep -q 'NoNewPrivileges=yes'")
     '';
   };
 in

@@ -69,6 +69,8 @@
   }
 
   function requestHostPermission(origin) {
+    /* Firefox host match patterns omit ports. Network requests still use
+     * the exact configured origin, including a non-default port. */
     var url = new URL(origin);
     var pattern = url.protocol + '//' + url.hostname + '/*';
     return new Promise(function (resolve) {
@@ -77,29 +79,48 @@
     });
   }
 
+  function isOriginShaped(value, allowLocalhost) {
+    try {
+      var url = new URL(String(value).trim());
+      if (url.username || url.password || url.search || url.hash) return false;
+      if (url.pathname !== '/' && url.pathname !== '') return false;
+      return url.protocol === 'https:' || (allowLocalhost && url.protocol === 'http:' &&
+        (url.hostname === 'localhost' || url.hostname === '127.0.0.1'));
+    } catch (e) {
+      return false;
+    }
+  }
+
   form.addEventListener('submit', function (event) {
     event.preventDefault();
     var origin = originInput.value.trim();
     var allowLocalhost = localhostInput.checked;
-    send({ type: 'SET_APPLIANCE_ORIGIN', applianceOrigin: origin, allowLocalhostDev: allowLocalhost })
-      .then(function (result) {
-        return requestHostPermission(result.applianceOrigin).then(function (granted) {
-          setStatus(
-            granted
-              ? 'Saved. Appliance: ' + result.applianceOrigin
-              : 'Saved, but host permission was not granted — connection tests will fail until you allow it.',
-            granted ? 'ok' : 'error'
-          );
+    /* Validate synchronously in the user gesture, request the host
+     * permission in the same gesture (Chrome/Firefox drop async
+     * permission prompts), and persist only after the grant. */
+    if (!isOriginShaped(origin, allowLocalhost)) {
+      setStatus('Enter an https:// appliance origin (no path or query).', 'error');
+      return;
+    }
+    requestHostPermission(new URL(origin).origin).then(function (granted) {
+      if (!granted) {
+        setStatus('Host permission was not granted — nothing was saved. Allow access and try again.', 'error');
+        return;
+      }
+      return send({ type: 'SET_APPLIANCE_ORIGIN', applianceOrigin: origin, allowLocalhostDev: allowLocalhost })
+        .then(function (result) {
+          setStatus('Saved. Appliance: ' + result.applianceOrigin, 'ok');
           originInput.value = result.applianceOrigin;
-        });
-      })
-      .catch(function (err) { setStatus(err.message, 'error'); });
+          return loadSettings();
+        })
+        .catch(function (err) { setStatus(err.message, 'error'); });
+    });
   });
 
   testButton.addEventListener('click', function () {
     setStatus('Testing…', '');
     send({ type: 'TEST_CONNECTION' })
-      .then(function () { setStatus('Appliance reachable at ' + originInput.value.trim(), 'ok'); })
+      .then(function (result) { setStatus('Appliance reachable at ' + result.applianceOrigin, 'ok'); })
       .catch(function (err) { setStatus(err.message, 'error'); });
   });
 

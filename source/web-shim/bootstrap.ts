@@ -11,6 +11,7 @@ import {
 } from './cip30/Cip30ApprovalModal';
 import {
   Cip45PeerConnect,
+  mountPeerConnectPage,
   buildCip45PairingUri,
   createApplianceCip45PeerConnect,
   parseCip45PairingUri,
@@ -124,13 +125,6 @@ function nodeRequestStub(_options?: unknown, cb?: (res: unknown) => void) {
 }
 
 function bootstrap(): void {
-  // CIP-30 origin-bound approval page (`/cip30/approve?req=<id>`): render
-  // the standalone approval modal instead of booting the full Daedalus SPA.
-  if (window.location.pathname === '/cip30/approve') {
-    mountCip30ApprovalPage().catch(() => undefined);
-    return;
-  }
-
   const serverEnv = (window as Window & { __BEAN_ENV__?: object })
     .__BEAN_ENV__ as
     | Partial<Environment> & { buildLabel?: string }
@@ -161,6 +155,17 @@ function bootstrap(): void {
     env?.authenticated || !env?.authRequired
   );
 
+  if (window.location.pathname === '/cip45/connect') {
+    if (isAuthenticated) mountPeerConnectPage();
+    else mountIfNeeded();
+    return;
+  }
+  if (window.location.pathname === '/cip30/approve') {
+    if (isAuthenticated) void mountCip30ApprovalPage();
+    else mountIfNeeded(); // Successful login reloads this exact URL.
+    return;
+  }
+
   if (isAuthenticated) {
     startSseBridge();
     mountCip30Watcher();
@@ -189,3 +194,6 @@ function bootstrap(): void {
 }
 
 bootstrap();
+if (!['/cip30/approve', '/cip45/connect'].includes(window.location.pathname)) {
+  require('../renderer/index');
+}

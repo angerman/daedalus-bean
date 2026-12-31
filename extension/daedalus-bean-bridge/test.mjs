@@ -16,6 +16,15 @@ import vm from 'node:vm';
 const DIR = dirname(fileURLToPath(import.meta.url));
 const read = (name) => readFileSync(join(DIR, name), 'utf8');
 
+const DAPP = 'https://dapp.example';
+const REWARDS = ['e0' + '11'.repeat(28)];
+const CONTEXT = JSON.stringify([0, REWARDS]);
+const ok = (result) => ({ ok: true, status: 200, json: async () => ({ result }) });
+const withAccount = (handler, network = 0, rewards = REWARDS) => async (url, init) => {
+  if (url.endsWith('/getNetworkId')) return ok(network);
+  if (url.endsWith('/getRewardAddresses')) return ok(rewards);
+  return handler(url, init);
+};
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ---------------------------------------------------------------------------
@@ -35,8 +44,21 @@ test('manifest is MV3 with minimal permissions and no <all_urls> harvesting', ()
   assert.equal(manifest.background.service_worker, 'background.js');
   assert.ok(manifest.action.default_popup.endsWith('popup.html'));
   for (const icon of Object.values(manifest.icons)) {
-    assert.ok(read(icon).length > 0 || true, `icon ${icon} referenced`);
+    assert.ok(read(icon).length > 0, `icon ${icon} referenced`);
   }
+});
+
+test('firefox manifest uses background scripts + gecko id (no service worker)', () => {
+  const manifest = JSON.parse(read('manifest.firefox.json'));
+  assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.version, JSON.parse(read('manifest.json')).version);
+  assert.ok(
+    Array.isArray(manifest.background.scripts) && manifest.background.scripts.includes('background.js'),
+    'firefox background.scripts must include background.js'
+  );
+  assert.ok(!('service_worker' in (manifest.background ?? {})), 'firefox must not declare a service worker');
+  assert.equal(typeof manifest.browser_specific_settings?.gecko?.id, 'string');
+  assert.ok(!JSON.stringify(manifest.permissions).includes('<all_urls>'));
 });
 
 test('extension sources contain no inline event handlers', () => {
@@ -74,7 +96,8 @@ test('inpage injects window.cardano.daedalusBean per CIP-30', () => {
   const provider = win.cardano?.daedalusBean;
   assert.ok(provider, 'provider injected');
   assert.equal(provider.name, 'Daedalus Bean');
-  assert.equal(provider.apiVersion, '0.1.0');
+  assert.equal(provider.apiVersion, '1');
+  assert.deepEqual(JSON.parse(JSON.stringify(provider.supportedExtensions)), [{ cip: 95 }]);
   assert.equal(typeof provider.icon, 'string');
   assert.ok(provider.icon.startsWith('data:image/svg+xml'));
   assert.equal(typeof provider.enable, 'function');
@@ -88,6 +111,8 @@ test('enable() round-trips via nonce postMessage and returns the full CIP-30 API
   const msg = posted[0].data;
   assert.equal(msg.target, 'daedalus-bean-inpage');
   assert.equal(msg.method, 'enable');
+  // JSON round-trip: inpage.js runs in a vm realm with its own Array prototype.
+  assert.deepEqual(JSON.parse(JSON.stringify(msg.params)), { extensions: [] });
   assert.equal(typeof msg.nonce, 'string');
   assert.ok(msg.nonce.length >= 32, 'nonce is a random 16-byte hex string');
   assert.equal(posted[0].origin, 'https://dapp.example');
@@ -102,16 +127,93 @@ test('enable() round-trips via nonce postMessage and returns the full CIP-30 API
 
   dispatch({
     source: win,
-    data: { target: 'daedalus-bean-inpage-response', nonce: msg.nonce, result: { enabled: true } },
+    data: { target: 'daedalus-bean-inpage-response', nonce: msg.nonce, result: { enabled: true, accountContext: CONTEXT, extensions: [] } },
   });
   const api = await promise;
   for (const method of [
     'getNetworkId', 'getBalance', 'getUtxos', 'getCollateral', 'getUsedAddresses',
-    'getUnusedAddresses', 'getChangeAddress', 'getRewardAddresses', 'signTx', 'signData', 'submitTx',
+    'getUnusedAddresses', 'getChangeAddress', 'getRewardAddresses', 'getExtensions',
+    'getRegisteredPubStakeKeys', 'signTx', 'signData', 'submitTx',
   ]) {
     assert.equal(typeof api[method], 'function', `api.${method} present`);
   }
   assert.equal(typeof api.experimental.getCollateral, 'function');
+  await assert.rejects(api.signTx('ab', 'false'), (err) => err.code === -1);
+  assert.equal(posted.length, 1);
+  assert.equal(api.cip95, undefined, 'no cip95 namespace without a negotiated extension');
+  assert.deepEqual(JSON.parse(JSON.stringify(await api.getExtensions())), []);
+});
+
+test('enable({extensions}) negotiates CIP-95 and exposes api.cip95', async () => {
+  const { win, posted, dispatch } = loadInpage();
+  const promise = win.cardano.daedalusBean.enable({ extensions: [{ cip: 95 }, { cip: 9999 }] });
+  const msg = posted[0].data;
+  assert.equal(msg.method, 'enable');
+  assert.deepEqual(JSON.parse(JSON.stringify(msg.params)), { extensions: [{ cip: 95 }, { cip: 9999 }] });
+  dispatch({
+    source: win,
+    data: {
+      target: 'daedalus-bean-inpage-response',
+      nonce: msg.nonce,
+      result: { enabled: true, accountContext: CONTEXT, extensions: [{ cip: 95 }] },
+    },
+  });
+  const api = await promise;
+  assert.deepEqual(JSON.parse(JSON.stringify(await api.getExtensions())), [{ cip: 95 }]);
+  assert.equal(typeof api.cip95, 'object');
+  for (const method of [
+    'getPubDRepKey', 'getRegisteredPubStakeKeys', 'getUnregisteredPubStakeKeys', 'signData',
+  ]) {
+    assert.equal(typeof api.cip95[method], 'function', `api.cip95.${method} present`);
+  }
+  // Top-level CIP-95 alias from the CIP-95 text (names getRegisteredPubStakeKeys bare).
+  assert.equal(typeof api.getRegisteredPubStakeKeys, 'function');
+});
+
+test('inpage maps approval timeouts to spec error codes', async () => {
+  const { win, posted, dispatch } = loadInpage();
+  const apiPromise = win.cardano.daedalusBean.enable();
+  dispatch({
+    source: win,
+    data: {
+      target: 'daedalus-bean-inpage-response',
+      nonce: posted[0].data.nonce,
+      result: { enabled: true, accountContext: CONTEXT, extensions: [] },
+    },
+  });
+  const api = await apiPromise;
+  // A codeless (truthy) error envelope takes the same path as an expired
+  // approval timer: connection errors must never report a user decision.
+  const cases = [
+    ['signTx', 'APIError', -2],
+    ['signData', 'APIError', -2],
+    ['submitTx', 'APIError', -2],
+    ['getBalance', 'APIError', -2],
+  ];
+  for (const [method, kind, code] of cases) {
+    const pending = method === 'signTx'
+      ? api.signTx('ab', false)
+      : method === 'signData'
+        ? api.signData('addr', 'ab')
+        : method === 'submitTx'
+          ? api.submitTx('ab')
+          : api.getBalance();
+    const entry = posted[posted.length - 1];
+    assert.equal(entry.data.method, method);
+    dispatch({
+      source: win,
+      data: {
+        target: 'daedalus-bean-inpage-response',
+        nonce: entry.data.nonce,
+        error: { info: 'Request timed out waiting for approval' },
+      },
+    });
+    await assert.rejects(
+      pending,
+      (err) => err.name === kind && err.code === code,
+      `${method} times out as ${kind} ${code}`
+    );
+  }
 });
 
 test('inpage surfaces CIP-30 error codes from background responses', async () => {
@@ -226,13 +328,13 @@ test('background enforces HTTPS-only appliance origins (localhost dev flag excep
   for (const bad of ['http://bean.local', 'http://localhost:8080', 'https://user:pass@bean.local', 'https://bean.local/path', 'https://bean.local/?x=1', 'ftp://bean.local', '']) {
     assert.throws(
       () => api.validateApplianceOrigin(bad),
-      (err) => err.kind === 'APIError' && err.code === -4,
+      (err) => err.kind === 'APIError' && err.code === -1,
       `rejects ${bad}`
     );
   }
   // Explicit dev flag opens http://localhost only — never LAN http.
   assert.equal(api.validateApplianceOrigin('http://localhost:8080', true), 'http://localhost:8080');
-  assert.throws(() => api.validateApplianceOrigin('http://bean.local', true), (err) => err.code === -4);
+  assert.throws(() => api.validateApplianceOrigin('http://bean.local', true), (err) => err.code === -1);
 });
 
 test('read methods proxy to the appliance with CSRF + dApp-origin headers', async () => {
@@ -241,15 +343,15 @@ test('read methods proxy to the appliance with CSRF + dApp-origin headers', asyn
     [APPLIANCE_KEYS.origin]: 'https://bean.local',
     [APPLIANCE_KEYS.approved]: ['https://dapp.example'],
   });
-  bg.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ result: '3000000' }) }));
+  bg.setFetch(withAccount(() => ok('1a002dc6c0')));
 
   const result = await bg.api.handleCip30Request(
-    { method: 'getBalance', params: {}, dAppOrigin: 'https://dapp.example' },
+    { method: 'getBalance', accountContext: CONTEXT, params: {}, dAppOrigin: 'https://dapp.example' },
     { tab: { url: 'https://dapp.example/swap' } }
   );
-  assert.equal(result, '3000000');
-  assert.equal(bg.fetchCalls.length, 1);
-  const [url, init] = bg.fetchCalls[0];
+  assert.equal(result, '1a002dc6c0');
+  assert.equal(bg.fetchCalls.length, 3);
+  const [url, init] = bg.fetchCalls[2];
   assert.equal(url, 'https://bean.local/api/cip30/getBalance');
   assert.equal(init.credentials, 'include');
   assert.equal(init.headers['X-Daedalus-Request'], '1');
@@ -277,10 +379,10 @@ test('origin scoping: a claimed origin disagreeing with the sender tab is reject
   });
   await assert.rejects(
     bg.api.handleCip30Request(
-      { method: 'getBalance', params: {}, dAppOrigin: 'https://dapp.example' },
+      { method: 'getBalance', accountContext: CONTEXT, params: {}, dAppOrigin: 'https://dapp.example' },
       { tab: { url: 'https://evil.example/phish' } }
     ),
-    (err) => err.code === -4
+    (err) => err.kind === 'APIError' && err.code === -1
   );
   assert.equal(bg.fetchCalls.length, 0);
 });
@@ -289,20 +391,26 @@ test('approval round-trip: enable opens the appliance approval page and records 
   const bg = loadBackground({ timeoutMs: 5000, pollMs: 5 });
   bg.seed({ [APPLIANCE_KEYS.origin]: 'https://bean.local', [APPLIANCE_KEYS.approved]: [] });
   let polls = 0;
-  bg.setFetch(async (url, init) => {
+  bg.setFetch(withAccount(async (url, init) => {
     if (String(url).endsWith('/api/cip30/requests') && init.method === 'POST') {
       return { ok: true, status: 201, json: async () => ({ id: 'req-42' }) };
     }
     polls += 1;
     const status = polls < 2 ? 'pending' : 'approved';
-    return { ok: true, status: 200, json: async () => ({ status }) };
-  });
+    return { ok: true, status: 200, json: async () => ({
+      status, result: { enabled: true, extensions: [{ cip: 95 }] },
+    }) };
+  }));
 
   const result = await bg.api.handleCip30Request(
-    { method: 'enable', params: {}, dAppOrigin: 'https://dapp.example' },
+    { method: 'enable', params: { extensions: [{ cip: 95 }, { cip: 9999 }] }, dAppOrigin: 'https://dapp.example' },
     { tab: { url: 'https://dapp.example/' } }
   );
   assert.equal(result.enabled, true);
+  assert.equal(result.accountContext, CONTEXT);
+  // Unknown extensions are dropped, never failed.
+  // (JSON round-trip: background.js runs in a vm realm with its own Array prototype.)
+  assert.deepEqual(JSON.parse(JSON.stringify(result.extensions)), [{ cip: 95 }]);
   assert.equal(bg.windowsCreated.length, 1);
   assert.equal(bg.windowsCreated[0].url, 'https://bean.local/cip30/approve?req=req-42');
   assert.equal(bg.windowsCreated[0].type, 'popup');
@@ -317,24 +425,112 @@ test('approval round-trip: enable opens the appliance approval page and records 
   assert.equal(body.dAppOrigin, 'https://dapp.example');
 });
 
-test('signTx approval timeout fails closed as TxSignError code 2', async () => {
+test('getExtensions returns the negotiated set; cip95 reads fail fast without it', async () => {
+  const bg = loadBackground({ timeoutMs: 5000, pollMs: 5 });
+  bg.seed({
+    [APPLIANCE_KEYS.origin]: 'https://bean.local',
+    [APPLIANCE_KEYS.approved]: ['https://dapp.example', 'https://bare.example'],
+  });
+  bg.setFetch(withAccount(() => { throw new Error('Unexpected method'); }));
+  // bare.example never negotiated: empty set, and cip95 reads are refused (-3), not declined-signed.
+  // (JSON round-trip: background.js runs in a vm realm with its own Array prototype.)
+  const bareExtensions = await bg.api.handleCip30Request(
+    { method: 'getExtensions', accountContext: CONTEXT, params: {}, dAppOrigin: 'https://bare.example' },
+    { tab: { url: 'https://bare.example/' } }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(bareExtensions)), []);
+  await assert.rejects(
+    bg.api.handleCip30Request(
+      { method: 'cip95.getPubDRepKey', accountContext: CONTEXT, params: {}, dAppOrigin: 'https://bare.example' },
+      { tab: { url: 'https://bare.example/' } }
+    ),
+    (err) => err.kind === 'APIError' && err.code === -3
+  );
+  // dapp.example negotiated cip 95 via enable; reads proxy to the appliance.
+  bg.setFetch(withAccount((url) => {
+    if (url.endsWith('/requests')) return { ok: true, json: async () => ({ id: 'upgrade' }) };
+    if (url.endsWith('/requests/upgrade')) {
+      return { ok: true, json: async () => ({ status: 'approved', result: { enabled: true, extensions: [{ cip: 95 }] } }) };
+    }
+    return ok('ab'.repeat(32));
+  }));
+  await bg.api.handleCip30Request(
+    { method: 'enable', params: { extensions: [{ cip: 95 }] }, dAppOrigin: 'https://dapp.example' },
+    { tab: { url: 'https://dapp.example/' } }
+  );
+  const negotiated = await bg.api.handleCip30Request(
+    { method: 'getExtensions', accountContext: CONTEXT, params: {}, dAppOrigin: 'https://dapp.example' },
+    { tab: { url: 'https://dapp.example/' } }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(negotiated)), [{ cip: 95 }]);
+  const drepKey = await bg.api.handleCip30Request(
+    { method: 'cip95.getPubDRepKey', accountContext: CONTEXT, params: {}, dAppOrigin: 'https://dapp.example' },
+    { tab: { url: 'https://dapp.example/' } }
+  );
+  assert.equal(drepKey, 'ab'.repeat(32));
+  const [url, init] = bg.fetchCalls[bg.fetchCalls.length - 1];
+  assert.equal(url, 'https://bean.local/api/cip30/cip95.getPubDRepKey');
+  assert.equal(init.headers['X-CIP30-DApp-Origin'], 'https://dapp.example');
+});
+
+test('cip95.signData opens the appliance approval page (governance signing)', async () => {
+  const bg = loadBackground({ timeoutMs: 5000, pollMs: 5 });
+  bg.seed({
+    [APPLIANCE_KEYS.origin]: 'https://bean.local',
+    [APPLIANCE_KEYS.approved]: ['https://gov.example'],
+  });
+  bg.seed({ 'daedalusBean.enabledExtensions': { 'https://gov.example': [{ cip: 95 }] } });
+  bg.setFetch(withAccount((url) => {
+    assert.ok(url.endsWith('/enable'));
+    return ok({ enabled: true, extensions: [{ cip: 95 }] });
+  }));
+  await bg.api.handleCip30Request(
+    { method: 'enable', params: { extensions: [{ cip: 95 }] }, dAppOrigin: 'https://gov.example' },
+    { tab: { url: 'https://gov.example/' } }
+  );
+  let polls = 0;
+  bg.setFetch(withAccount(async (url, init) => {
+    if (String(url).endsWith('/api/cip30/requests') && init.method === 'POST') {
+      const body = JSON.parse(init.body);
+      assert.equal(body.method, 'cip95.signData');
+      return { ok: true, status: 201, json: async () => ({ id: 'req-drep' }) };
+    }
+    polls += 1;
+    const status = polls < 2 ? 'pending' : 'approved';
+    return {
+      ok: true,
+      status: 200,
+      json: async () => (status === 'approved'
+        ? { status, result: { signature: 'aa', key: 'bb' } }
+        : { status }),
+    };
+  }));
+  const result = await bg.api.handleCip30Request(
+    { method: 'cip95.signData', accountContext: CONTEXT, params: { addr: 'drep1abc', payloadHex: 'ab' }, dAppOrigin: 'https://gov.example' },
+    { tab: { url: 'https://gov.example/' } }
+  );
+  assert.deepEqual(result, { signature: 'aa', key: 'bb' });
+  assert.equal(bg.windowsCreated[0].url, 'https://bean.local/cip30/approve?req=req-drep');
+});
+
+test('signTx approval timeout is distinct from a user decline', async () => {
   const bg = loadBackground({ timeoutMs: 60, pollMs: 5 });
   bg.seed({
     [APPLIANCE_KEYS.origin]: 'https://bean.local',
     [APPLIANCE_KEYS.approved]: ['https://dapp.example'],
   });
-  bg.setFetch(async (url, init) => {
+  bg.setFetch(withAccount(async (url, init) => {
     if (String(url).endsWith('/api/cip30/requests') && init.method === 'POST') {
       return { ok: true, status: 201, json: async () => ({ id: 'req-timeout' }) };
     }
     return { ok: true, status: 200, json: async () => ({ status: 'pending' }) };
-  });
+  }));
   await assert.rejects(
     bg.api.handleCip30Request(
-      { method: 'signTx', params: { txHex: 'a1b2' }, dAppOrigin: 'https://dapp.example' },
+      { method: 'signTx', accountContext: CONTEXT, params: { txHex: 'a1b2' }, dAppOrigin: 'https://dapp.example' },
       { tab: { url: 'https://dapp.example/' } }
     ),
-    (err) => err.kind === 'TxSignError' && err.code === 2
+    (err) => err.kind === 'APIError' && err.code === -2 && /timed out/.test(err.info)
   );
 });
 
@@ -346,7 +542,7 @@ test('popup settings messages validate the appliance origin and revoke origins',
 
   const bad = await bg.sendMessage({ type: 'SET_APPLIANCE_ORIGIN', applianceOrigin: 'http://bean.local' });
   assert.equal(bad.ok, false);
-  assert.equal(bad.error.code, -4);
+  assert.equal(bad.error.code, -1);
   assert.equal(bg.store.get(APPLIANCE_KEYS.origin), 'https://bean.local', 'rejected save leaves prior origin intact');
 
   bg.seed({ [APPLIANCE_KEYS.approved]: ['https://dapp.example', 'https://other.example'] });
@@ -366,6 +562,7 @@ test('zero-key invariant: storage holds only origin + approvals, sources hold no
         'daedalusBean.allowLocalhostDev',
         'daedalusBean.applianceOrigin',
         'daedalusBean.approvedDAppOrigins',
+        'daedalusBean.enabledExtensions',
       ].sort());
       for (const key of bg.store.keys()) {
         assert.ok(allowed.has(key), `unexpected storage key: ${key}`);
@@ -375,4 +572,94 @@ test('zero-key invariant: storage holds only origin + approvals, sources hold no
         assert.ok(!keyMaterialPattern.test(read(file)), `${file} must not handle key material`);
       }
     });
+});
+
+function connectedBackground() {
+  const bg = loadBackground();
+  bg.seed({ [APPLIANCE_KEYS.origin]: 'https://bean.local', [APPLIANCE_KEYS.approved]: [DAPP] });
+  const rpc = (method, params = {}, accountContext = CONTEXT) => bg.sendMessage({
+    type: 'CIP30_REQUEST', method, params, dAppOrigin: DAPP, accountContext,
+  }, { tab: { url: DAPP } });
+  return { bg, rpc };
+}
+
+test('a connected API reports AccountChange until the dApp re-enables', async () => {
+  const { bg, rpc } = connectedBackground();
+  const handle = (url) => url.endsWith('/enable') ? ok({ enabled: true, extensions: [] }) : ok('01');
+  for (const [network, rewards] of [[1, REWARDS], [0, ['e0' + '22'.repeat(28)]]]) {
+    bg.setFetch(withAccount(handle, network, rewards));
+    const stale = await rpc('signTx', { txHex: 'a0' });
+    assert.equal(stale.error.code, -4);
+    assert.equal(bg.windowsCreated.length, 0);
+    const fresh = await rpc('enable');
+    assert.equal(fresh.result.accountContext, JSON.stringify([network, rewards]));
+    assert.equal((await rpc('getBalance', {}, fresh.result.accountContext)).result, '01');
+  }
+  assert.ok(!JSON.stringify([...bg.store.values()]).includes(REWARDS[0]));
+});
+
+test('pagination maxSize reaches the page and null remains an insufficient UTxO result', async () => {
+  const { bg, rpc } = connectedBackground();
+  bg.setFetch(withAccount(() => ({ ok: false, status: 400, json: async () => ({ maxSize: 50 }) })));
+  const response = await rpc('getUtxos', { paginate: { page: 0, limit: 51 } });
+  assert.equal(response.error.maxSize, 50);
+  const { win, posted, dispatch } = loadInpage();
+  const emit = (body) => dispatch({ source: win, data: {
+    target: 'daedalus-bean-inpage-response', nonce: posted.at(-1).data.nonce, ...body,
+  } });
+  const connecting = win.cardano.daedalusBean.enable();
+  emit({ result: { enabled: true, extensions: [], accountContext: CONTEXT } });
+  const api = await connecting;
+  const page = api.getUtxos(undefined, { page: 0, limit: 51 });
+  assert.equal(posted.at(-1).data.accountContext, CONTEXT);
+  emit({ error: response.error });
+  await assert.rejects(page, (err) => err.maxSize === 50 && !('code' in err));
+  bg.setFetch(withAccount(() => ok(null)));
+  assert.equal((await rpc('getUtxos')).result, null);
+});
+
+test('missing, malformed and unreadable results are internal errors', async () => {
+  const { bg, rpc } = connectedBackground();
+  for (const [method, result] of [
+    ['getBalance', undefined], ['getBalance', 'f'], ['getUsedAddresses', ['not-hex']],
+    ['getUtxos', [undefined]], ['getChangeAddress', {}],
+  ]) {
+    bg.setFetch(withAccount(() => ok(result)));
+    assert.equal((await rpc(method)).error.code, -2, method);
+  }
+  bg.setFetch(() => ok('0'));
+  assert.equal((await rpc('getNetworkId')).error.code, -2);
+  bg.setFetch(() => ({ ok: true, json: async () => { throw new Error('invalid JSON'); } }));
+  assert.equal((await rpc('getNetworkId')).error.code, -2);
+});
+
+test('failed requests preserve the original error and only explicit rejection means decline', async () => {
+  const { bg, rpc } = connectedBackground();
+  const proof = { kind: 'TxSignError', code: 1, info: 'No matching key' };
+  for (const [method, detail, kind, code] of [
+    ['signTx', { status: 'failed', error: proof }, 'TxSignError', 1],
+    ['signTx', { status: 'rejected' }, 'TxSignError', 2],
+    ['signData', { status: 'expired' }, 'APIError', -2],
+    ['signData', { status: 'rejected' }, 'DataSignError', 3],
+    ['signData', { status: 'approved', result: { signature: 'aa' } }, 'APIError', -2],
+    ['signTx', { status: 'approved' }, 'APIError', -2],
+    ['submitTx', { status: 'approved', result: 'ff' }, 'APIError', -2],
+  ]) {
+    bg.setFetch(withAccount((url) => ({
+      ok: true, json: async () => url.endsWith('/requests') ? { id: 'approval' } : detail,
+    })));
+    const { error } = await rpc(method);
+    assert.equal(error.kind, kind);
+    assert.equal(error.code, code);
+    if (detail.error) assert.equal(error.info, proof.info);
+  }
+});
+
+test('changing appliances clears old grants and negotiated extensions', async () => {
+  const { bg, rpc } = connectedBackground();
+  bg.seed({ 'daedalusBean.enabledExtensions': { [DAPP]: [{ cip: 95 }] } });
+  await bg.sendMessage({ type: 'SET_APPLIANCE_ORIGIN', applianceOrigin: 'https://new.local' });
+  assert.equal((await rpc('isEnabled')).result.enabled, false);
+  assert.equal((await rpc('getExtensions')).error.code, -3);
+  assert.equal(bg.store.get('daedalusBean.enabledExtensions')[DAPP], undefined);
 });

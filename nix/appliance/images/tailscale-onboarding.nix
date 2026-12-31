@@ -130,6 +130,7 @@ in
       after = [ "tailscaled.service" "network-online.target" ];
       wants = [ "tailscaled.service" "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      unitConfig.RequiresMountsFor = "/boot/firmware";
       unitConfig.ConditionPathExists = cfg.dropFile;
       serviceConfig = hardening // {
         Type = "oneshot";

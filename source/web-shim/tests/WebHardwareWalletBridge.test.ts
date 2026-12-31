@@ -16,21 +16,63 @@ function hex(bytes: Uint8Array): string {
     .join('');
 }
 
-/** Independent (test-side) Ledger HID framing, not shared with the bridge. */
-function framePayload(payload: Uint8Array): Array<Uint8Array> {
+/**
+ * Independent (test-side) reference Ledger HID framing, mirroring
+ * @ledgerhq/devices `hid-framing` exactly: `[channel(2), 0x05, seq(2)]`
+ * headers, `[len(2 BE), payload...]` prefix on the first block, payload
+ * from byte 7 on block 0 and byte 5 afterwards.
+ */
+function frameReference(payload: Uint8Array): Array<Uint8Array> {
+  const prefixed = new Uint8Array(2 + payload.length);
+  prefixed[0] = (payload.length >> 8) & 0xff;
+  prefixed[1] = payload.length & 0xff;
+  prefixed.set(payload, 2);
   const frames: Array<Uint8Array> = [];
-  for (let offset = 0; offset < payload.length; offset += 59) {
-    const chunk = payload.slice(offset, offset + 59);
+  const blockCount = Math.max(1, Math.ceil(prefixed.length / 59));
+  for (let seq = 0; seq < blockCount; seq += 1) {
     const frame = new Uint8Array(64);
     frame[0] = 0x01;
     frame[1] = 0x01;
     frame[2] = 0x05;
-    frame[3] = (payload.length >> 8) & 0xff;
-    frame[4] = payload.length & 0xff;
-    frame.set(chunk, 5);
+    frame[3] = (seq >> 8) & 0xff;
+    frame[4] = seq & 0xff;
+    frame.set(prefixed.slice(seq * 59, seq * 59 + 59), 5);
     frames.push(frame);
   }
   return frames;
+}
+
+/** Reassemble incoming request blocks; announces the bare APDU length. */
+function reassembleReferenceRequest(frames: Array<Uint8Array>): Uint8Array {
+  const totalLength = (frames[0][5] << 8) | frames[0][6];
+  const parts: Array<Uint8Array> = [frames[0].slice(7)];
+  for (let i = 1; i < frames.length; i += 1) {
+    parts.push(frames[i].slice(5));
+  }
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  parts.forEach((part) => {
+    joined.set(part, offset);
+    offset += part.length;
+  });
+  // The length prefix lives in the frame header (bytes 5-6), not in the
+  // payload: the joined bytes ARE the APDU plus zero padding.
+  return joined.slice(0, totalLength);
+}
+
+/** Payload bytes delivered so far (first block contributes from byte 7). */
+function receivedReferenceBytes(frames: Array<Uint8Array>): number {
+  if (frames.length === 0) return 0;
+  let received = Math.max(0, frames[0].length - 7);
+  for (let i = 1; i < frames.length; i += 1) {
+    received += Math.max(0, frames[i].length - 5);
+  }
+  return received;
+}
+
+function announcedReferenceLength(first: Uint8Array): number {
+  return (first[5] << 8) | first[6];
 }
 
 function responsePayloadFor(apdu: Uint8Array): Uint8Array {
@@ -83,18 +125,13 @@ class MockHidDevice {
 
   sendReport = jest.fn(async (_reportId: number, data: Uint8Array) => {
     this.pending.push(new Uint8Array(data));
-    const totalLength = (this.pending[0][3] << 8) | this.pending[0][4];
-    const received = this.pending.reduce((sum, f) => sum + 59, 0);
-    if (received >= totalLength) {
-      const joined = new Uint8Array(this.pending.length * 59);
-      this.pending.forEach((frame, i) => {
-        joined.set(frame.slice(5), i * 59);
-      });
-      const apdu = joined.slice(0, totalLength);
+    const totalLength = announcedReferenceLength(this.pending[0]);
+    if (receivedReferenceBytes(this.pending) >= totalLength) {
+      const apdu = reassembleReferenceRequest(this.pending);
       this.receivedApdus.push(apdu);
       this.pending = [];
       const response = responsePayloadFor(apdu);
-      framePayload(response).forEach((frame) => {
+      frameReference(response).forEach((frame) => {
         this.dispatchedFrames += 1;
         const event = {
           data: new DataView(frame.buffer, frame.byteOffset, frame.length),
@@ -129,14 +166,12 @@ class MockUsbDevice {
   transferOut = jest.fn(async (_endpoint: number, data: BufferSource) => {
     const frame = new Uint8Array(data as ArrayBuffer);
     this.pending.push(frame);
-    const totalLength = (this.pending[0][3] << 8) | this.pending[0][4];
-    if (this.pending.length * 59 >= totalLength) {
-      const joined = new Uint8Array(this.pending.length * 59);
-      this.pending.forEach((f, i) => joined.set(f.slice(5), i * 59));
-      const apdu = joined.slice(0, totalLength);
+    const totalLength = announcedReferenceLength(this.pending[0]);
+    if (receivedReferenceBytes(this.pending) >= totalLength) {
+      const apdu = reassembleReferenceRequest(this.pending);
       this.receivedApdus.push(apdu);
       this.pending = [];
-      this.inbound = framePayload(responsePayloadFor(apdu));
+      this.inbound = frameReference(responsePayloadFor(apdu));
     }
     return { bytesWritten: frame.length };
   });
@@ -182,7 +217,8 @@ async function loadBridge(): Promise<BridgeModule> {
 function makeHidNavigator(device: MockHidDevice | null) {
   return {
     getDevices: jest.fn(async () => (device ? [device] : [])),
-    requestDevice: jest.fn(async () => device),
+    // WebHID resolves requestDevice to an array of picked devices.
+    requestDevice: jest.fn(async () => (device ? [device] : [])),
     addEventListener: jest.fn(),
     removeEventListener: jest.fn(),
   };
@@ -278,29 +314,59 @@ describe('browser capability detection', () => {
 });
 
 describe('Ledger HID framing', () => {
-  it('frames a short APDU into one 64-byte packet with the 5-byte header', () => {
+  it('frames a short APDU into one 64-byte packet with sequence 0', () => {
     const apdu = bridge.buildApdu(0xd7, 0x00, 0x00, 0x00);
     expect(hex(apdu)).toBe('d7000000');
     const frames = bridge.frameApdu(apdu);
     expect(frames).toHaveLength(1);
     expect(frames[0]).toHaveLength(64);
+    // Header: channel 0x0101, tag 0x05, sequence 0.
     expect(Array.from(frames[0].slice(0, 5))).toEqual([
-      0x01, 0x01, 0x05, 0x00, 0x04,
+      0x01, 0x01, 0x05, 0x00, 0x00,
     ]);
-    expect(hex(frames[0].slice(5, 9))).toBe('d7000000');
+    // First block carries the APDU length, then the APDU.
+    expect(hex(frames[0].slice(5, 11))).toBe('0004d7000000');
   });
 
-  it('splits multi-frame APDUs at 59 payload bytes and reassembles them', () => {
+  it('numbers continuation blocks with increasing sequences, not lengths', () => {
     const data = Uint8Array.from({ length: 200 }, (_, i) => i & 0xff);
     const apdu = bridge.buildApdu(0xd7, 0x11, 0x00, 0x00, data);
     const frames = bridge.frameApdu(apdu);
-    expect(frames.length).toBe(Math.ceil(apdu.length / 59));
-    frames.forEach((frame) => {
+    expect(frames.length).toBe(Math.ceil((apdu.length + 2) / 59));
+    frames.forEach((frame, seq) => {
       expect(frame).toHaveLength(64);
       expect(Array.from(frame.slice(0, 3))).toEqual([0x01, 0x01, 0x05]);
-      expect((frame[3] << 8) | frame[4]).toBe(apdu.length);
+      expect((frame[3] << 8) | frame[4]).toBe(seq);
     });
     expect(hex(bridge.reassembleHidFrames(frames))).toBe(hex(apdu));
+  });
+
+  it('rejects responses with a wrong channel, tag, or sequence', () => {
+    const apdu = bridge.buildApdu(0xd7, 0x00, 0x00, 0x00);
+    const frames = bridge.frameApdu(apdu);
+    const tamperedChannel = Uint8Array.from(frames[0]);
+    tamperedChannel[0] = 0x02;
+    expect(() => bridge.deframeHidFrame(tamperedChannel, 0, true)).toThrow(
+      /channel/
+    );
+    const tamperedSeq = Uint8Array.from(frames[0]);
+    tamperedSeq[4] = 0x01;
+    expect(() => bridge.deframeHidFrame(tamperedSeq, 0, true)).toThrow(
+      /sequence/
+    );
+    const tamperedTag = Uint8Array.from(frames[0]);
+    tamperedTag[2] = 0x06;
+    expect(() => bridge.deframeHidFrame(tamperedTag, 0, true)).toThrow(/tag/);
+  });
+
+  it('round-trips a response through the reference layout', () => {
+    const payload = Uint8Array.from(
+      { length: 100 },
+      (_, i) => (i * 3 + 1) & 0xff
+    );
+    const frames = frameReference(payload);
+    expect(frames.length).toBeGreaterThan(1);
+    expect(hex(bridge.reassembleHidFrames(frames))).toBe(hex(payload));
   });
 
   it('strips the 0x9000 status word and rejects error status words', () => {
@@ -440,7 +506,7 @@ describe('Ledger WebHID flow (mocked device)', () => {
 
   it('requests pairing with the Ledger vendor filter when unpaired', async () => {
     const hid = makeHidNavigator(null);
-    (hid.requestDevice as jest.Mock).mockResolvedValue(device);
+    (hid.requestDevice as jest.Mock).mockResolvedValue([device]);
     setNavigatorProp('hid', hid);
     bridge = await loadBridge();
     await bridge.WebHardwareWalletBridge.getTransport({
@@ -450,6 +516,48 @@ describe('Ledger WebHID flow (mocked device)', () => {
     expect(hid.requestDevice).toHaveBeenCalledWith({
       filters: [{ vendorId: VENDOR_ID }],
     });
+  });
+
+  it('tolerates a single-device requestDevice resolution', async () => {
+    const hid = makeHidNavigator(null);
+    (hid.requestDevice as jest.Mock).mockResolvedValue(device);
+    setNavigatorProp('hid', hid);
+    bridge = await loadBridge();
+    const transport = await bridge.WebHardwareWalletBridge.getTransport({
+      isTrezor: false,
+      devicePath: null,
+    });
+    expect(transport.deviceType).toBe('ledger');
+  });
+
+  it('fails closed when the picker is dismissed with no device', async () => {
+    const hid = makeHidNavigator(null);
+    (hid.requestDevice as jest.Mock).mockResolvedValue([]);
+    setNavigatorProp('hid', hid);
+    bridge = await loadBridge();
+    await expect(
+      bridge.WebHardwareWalletBridge.getTransport({
+        isTrezor: false,
+        devicePath: null,
+      })
+    ).rejects.toThrow(/No Ledger device selected/);
+  });
+
+  it('decorateAppAPIMethods serializes concurrent app calls', async () => {
+    const transport = new bridge.WebLedgerTransport(
+      new MockHidDevice() as never,
+      'webhid'
+    );
+    const calls: Array<string> = [];
+    const self: Record<string, unknown> = {
+      getVersion: async () => {
+        calls.push('version');
+        return 'v';
+      },
+    };
+    transport.decorateAppAPIMethods(self, ['getVersion', 'missing'], 'ADA');
+    await (self.getVersion as () => Promise<unknown>)();
+    expect(calls).toEqual(['version']);
   });
 });
 
@@ -651,6 +759,16 @@ describe('Trezor Connect flow (mocked window.TrezorConnect)', () => {
     );
     expect(trezor.cardanoSignTransaction).toHaveBeenCalledWith(request);
     expect(result).toMatchObject({ success: true });
+  });
+
+  it('signTransactionTrezor surfaces a failed sign payload', async () => {
+    trezor.cardanoSignTransaction.mockResolvedValueOnce({
+      success: false,
+      payload: { error: 'user cancelled' },
+    } as never);
+    await expect(
+      bridge.WebHardwareWalletBridge.signTransactionTrezor({ inputs: [] })
+    ).rejects.toThrow(/user cancelled/);
   });
 
   it('resetTrezorAction calls TrezorConnect.cancel()', async () => {

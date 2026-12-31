@@ -23,13 +23,28 @@ import {
   type Cip30ApprovalRequest,
   type Cip30Resolution,
 } from './Cip30Contract';
+import {
+  decodeUtf8Strict,
+  hasGovernanceContent,
+  inspectTransaction,
+  isPreviewableText,
+  summarizeInspectedTx,
+  type InspectedTx,
+} from './Cip95Contract';
 
 export const CIP30_APPROVAL_MODAL_ID = 'bean-cip30-approval-modal';
 export const CIP30_APPROVAL_TIMEOUT_MS = 180000;
+/** Backstop while the signed approval posts (signing itself has no deadline). */
+export const CIP30_APPROVAL_SIGNING_TIMEOUT_MS = 60000;
 export const CIP30_PENDING_ENDPOINT = '/api/cip30/pending';
 
 /** Request ids with a modal currently on screen (watcher/CIP-45 dedupe). */
 const activeApprovalIds = new Set<string>();
+
+/** True while any approval modal is on screen — at most one decides at a time. */
+export function anyActiveApprovalModal(): boolean {
+  return activeApprovalIds.size > 0;
+}
 
 export function hasActiveApprovalModal(id: string): boolean {
   return activeApprovalIds.has(id);
@@ -102,6 +117,9 @@ export async function fetchCip30Request(
   }
   const body = (await response.json()) as Record<string, unknown>;
   const raw = (body.request as Record<string, unknown>) ?? body;
+  if (raw.status !== undefined && raw.status !== 'pending') {
+    throw new Error('This approval request has already ended.');
+  }
   return validateApprovalRequest({ ...raw, id: (raw.id as string) ?? id });
 }
 
@@ -134,7 +152,7 @@ export async function resolveCip30Request(
  */
 export const defaultCip30Signer: Cip30Signer = async (request) => {
   const params = (request.params || {}) as Record<string, unknown>;
-  if (params.witness !== undefined) return params.witness;
+  if (request.method !== 'signTx') return {};
   if (params.ledgerRequest) {
     return WebHardwareWalletBridge.signTransactionLedger(
       params.ledgerRequest as Parameters<
@@ -163,17 +181,100 @@ const TONE_BACKGROUNDS: Record<string, string> = {
   neutral: '#334155',
 };
 
+const APPROVE_LABELS: Record<string, string> = {
+  enable: 'Connect',
+  signTx: 'Sign transaction',
+  signData: 'Sign message',
+  'cip95.signData': 'Sign governance message',
+  submitTx: 'Submit transaction',
+};
+
+function approveLabelFor(method: string): string {
+  return APPROVE_LABELS[method] ?? 'Approve';
+}
+
+/** Best-effort signing-key role for a CIP-30/CIP-95 `signData` address. */
+export function signDataKeyRole(addr: string): 'payment key' | 'staking key' | 'DRep key' | 'unknown key' {
+  const value = addr.trim();
+  if (/^drep/i.test(value)) return 'DRep key';
+  if (/^stake/i.test(value)) return 'staking key';
+  if (/^addr/i.test(value)) return 'payment key';
+  const hex = value.toLowerCase().replace(/^0x/, '');
+  if (/^[0-9a-f]+$/.test(hex) && hex.length >= 2) {
+    const header = parseInt(hex.slice(0, 2), 16);
+    if (hex.length === 58 && (header === 0x22 || header === 0x23)) return 'DRep key';
+    if (hex.length === 64) return 'unknown key';
+    const type = header >> 4;
+    if (type === 14 || type === 15) return 'staking key';
+    if (type <= 7) return 'payment key';
+  }
+  return 'unknown key';
+}
+
+function utf8Preview(payloadHex: string): string | null {
+  const pairs = payloadHex.match(/../g) || [];
+  const bytes = new Uint8Array(pairs.length);
+  for (let i = 0; i < pairs.length; i++) {
+    const v = parseInt(pairs[i] as string, 16);
+    if (Number.isNaN(v)) return null;
+    bytes[i] = v;
+  }
+  const text = decodeUtf8Strict(bytes);
+  if (text !== null && isPreviewableText(text)) return text;
+  return null;
+}
+
 export function renderCip30ApprovalModal(
   request: Cip30ApprovalRequest,
   deps: Cip30ApprovalDeps = {}
 ): Cip30ApprovalHandle {
+  // Fail closed on concurrent renders: the operator decides one request at
+  // a time, and duplicate DOM ids would confuse assistive tech and tests.
+  if (activeApprovalIds.size > 0) {
+    throw new Error('Another approval request is already on screen');
+  }
   const fetchFn = deps.fetchFn ?? defaultFetch();
   const signer = deps.signer ?? defaultCip30Signer;
   const timeoutMs = deps.timeoutMs ?? CIP30_APPROVAL_TIMEOUT_MS;
   const summary = summaryFromRequest(request);
-  const badge = networkBadge(summary.network ?? request.network);
+  const badge = networkBadge(request.network ?? summary.network);
+  // summaryFromRequest lets the request network win; compare against the
+  // RAW dApp-supplied summary here so a conflicting suggestion is visible
+  // instead of silently absorbed.
+  const rawSummaryNetwork = (request.params as { summary?: { network?: unknown } })
+    .summary?.network;
+  const networkConflict =
+    request.network !== undefined &&
+    rawSummaryNetwork !== undefined &&
+    String(request.network) !== String(rawSummaryNetwork);
+
+  // Decode the exact transaction bytes for sign/submit requests. A request
+  // whose bytes cannot be decoded shows an explicit warning and cannot be
+  // approved — never "No ADA or asset movement".
+  let inspected: InspectedTx | null = null;
+  let decodeError: string | null = null;
+  const txHex =
+    request.method === 'signTx' || request.method === 'submitTx'
+      ? (request.params as { txHex?: unknown }).txHex
+      : undefined;
+  if (typeof txHex === 'string') {
+    try {
+      inspected = inspectTransaction(txHex);
+      if (request.network !== undefined && (
+        (inspected.networkId !== null && inspected.networkId !== badge.networkId) ||
+        inspected.outputs.some(({ addressHex }) => {
+          const header = parseInt(addressHex.slice(0, 2), 16);
+          return (header >> 4) <= 7 && (header & 15) !== badge.networkId;
+        })
+      )) throw new Error('Transaction network differs from the wallet network');
+    } catch (err) {
+      decodeError = err instanceof Error ? err.message : 'Could not decode the transaction.';
+    }
+  }
 
   let settled = false;
+  let posting = false;
+  let signing = false;
   let timer: number | undefined;
   let resolveDone: ((resolution: Cip30Resolution) => void) | undefined;
   const done = new Promise<Cip30Resolution>((resolve) => {
@@ -212,6 +313,16 @@ export function renderCip30ApprovalModal(
   origin.style.cssText =
     'font-size:17px;font-weight:700;word-break:break-all;margin-bottom:12px;';
 
+  // CIP-45 peer identity: shown alongside the origin so reads and
+  // approvals name the same peer (P1-6).
+  let peerEl: HTMLDivElement | null = null;
+  if (request.peerLabel && request.peerLabel !== request.dAppOrigin) {
+    peerEl = el('div', `Peer: ${request.peerLabel}`);
+    peerEl.dataset.testid = 'cip30-peer';
+    peerEl.style.cssText =
+      'font-size:13px;color:#8ea3c8;word-break:break-all;margin:-8px 0 12px;';
+  }
+
   const badgeEl = el('span', badge.label);
   badgeEl.dataset.testid = 'cip30-network';
   badgeEl.dataset.tone = badge.tone;
@@ -229,39 +340,91 @@ export function renderCip30ApprovalModal(
 
   const detailList = el('ul');
   detailList.dataset.testid = 'cip30-summary';
-  detailList.style.cssText = 'margin:0 0 14px;padding-left:18px;';
-  const lines = summarizeTx(summary);
-  if (request.method === 'signData') {
-    const params = request.params as { addr?: string; payloadHex?: string };
-    if (params.addr) lines.push(`Sign for address: ${params.addr}`);
-    if (params.payloadHex) {
-      const hex = params.payloadHex;
+  detailList.style.cssText =
+    'margin:0 0 14px;padding-left:18px;max-height:240px;overflow-y:auto;' +
+    'word-break:break-word;';
+  const lines: string[] = [];
+  if (inspected) {
+    // The decoded bytes are authoritative: outputs, fee, governance.
+    summarizeInspectedTx(inspected).forEach((line) => lines.push(line));
+    lines.push('Wallet balance change is unknown until inputs and change are resolved.');
+    const claims = summarizeTx(summary);
+    if (claims.length) lines.push('Unverified dApp claims', ...claims);
+    if (hasGovernanceContent(inspected)) {
       lines.push(
-        `Data payload: ${hex.length > 42 ? `${hex.slice(0, 42)}…` : hex}`
+        'Governance content above comes from the decoded transaction body — ' +
+          'verify every vote, certificate and proposal before approving.'
       );
     }
   }
+  if (decodeError) {
+    lines.push(
+      `WARNING: the transaction bytes could not be decoded (${decodeError}). ` +
+        'Approval is disabled — ask the dApp for a valid transaction.'
+    );
+  }
+  if (request.method === 'signData' || request.method === 'cip95.signData') {
+    const params = request.params as { addr?: string; payloadHex?: string };
+    if (params.addr) {
+      lines.push(
+        `Sign with ${signDataKeyRole(params.addr)} for address: ${params.addr}`
+      );
+    }
+    if (typeof params.payloadHex === 'string') {
+      const hex = params.payloadHex.toLowerCase().replace(/^0x/, '');
+      lines.push(`Data payload: ${hex.length / 2} bytes (shown in full below)`);
+      const preview = utf8Preview(hex);
+      if (preview !== null && preview !== '') lines.push(`Message text: ${preview}`);
+    }
+  }
   if (request.method === 'enable') {
+    const extensions = (request.params as { extensions?: Array<{ cip?: unknown }> })
+      .extensions;
+    const wanted = Array.isArray(extensions)
+      ? extensions
+          .map((e) => (e && typeof e.cip === 'number' ? `cip-${e.cip}` : null))
+          .filter((s): s is string => s !== null)
+      : [];
     lines.push(
       'Connect this dApp to your wallet (read access to addresses, balance and UTxOs).'
     );
+    lines.push(
+      wanted.length > 0
+        ? `Requested governance extensions: ${wanted.join(', ')}.`
+        : 'No governance extensions requested.'
+    );
   }
-  if (lines.length === 0) {
-    lines.push('No ADA or asset movement in this request.');
+  if (request.method === 'submitTx') {
+    lines.push('Submit an externally built transaction to the network as-is.');
+  }
+  if (networkConflict) {
+    lines.push(
+      `WARNING: the dApp summary names network ${String(rawSummaryNetwork)} but the ` +
+        `request targets ${String(request.network)} — the request network applies.`
+    );
   }
   lines.forEach((line) => {
     const item = el('li', line);
     detailList.appendChild(item);
   });
 
-  const scriptHashes = summary.scriptHashes || [];
-  let scriptEl: HTMLDivElement | null = null;
-  if (scriptHashes.length > 0) {
-    scriptEl = el('div');
-    scriptEl.dataset.testid = 'cip30-script-hashes';
-    scriptEl.style.cssText =
-      'margin:0 0 14px;font-size:12px;color:#fbbf24;word-break:break-all;';
-    scriptEl.textContent = `Plutus/UPLC script hashes: ${scriptHashes.join(', ')}`;
+  // Full signData payload in an expandable block: distinct messages must
+  // never look identical. textContent only — no HTML interpretation.
+  let payloadDetails: HTMLDetailsElement | null = null;
+  if (request.method === 'signData' || request.method === 'cip95.signData') {
+    const params = request.params as { payloadHex?: unknown };
+    if (typeof params.payloadHex === 'string') {
+      payloadDetails = document.createElement('details');
+      payloadDetails.dataset.testid = 'cip30-payload-full';
+      payloadDetails.style.cssText = 'margin:0 0 14px;font-size:12px;color:#c6d4ee;';
+      const summaryEl = document.createElement('summary');
+      summaryEl.textContent = 'Full payload hex';
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'white-space:pre-wrap;word-break:break-all;';
+      pre.textContent = params.payloadHex.toLowerCase().replace(/^0x/, '');
+      payloadDetails.appendChild(summaryEl);
+      payloadDetails.appendChild(pre);
+    }
   }
 
   const transportEl = el(
@@ -286,7 +449,7 @@ export function renderCip30ApprovalModal(
   const rejectButton = el('button', 'Reject');
   rejectButton.type = 'button';
   rejectButton.dataset.testid = 'cip30-reject';
-  const approveButton = el('button', 'Approve');
+  const approveButton = el('button', approveLabelFor(request.method));
   approveButton.type = 'button';
   approveButton.dataset.testid = 'cip30-approve';
   [rejectButton, approveButton].forEach((button) => {
@@ -298,7 +461,7 @@ export function renderCip30ApprovalModal(
   approveButton.style.borderColor = '#3d6bff';
 
   const setButtonsEnabled = (enabled: boolean) => {
-    approveButton.disabled = !enabled;
+    approveButton.disabled = !enabled || Boolean(decodeError);
     rejectButton.disabled = !enabled;
   };
 
@@ -313,7 +476,8 @@ export function renderCip30ApprovalModal(
   };
 
   const reject = async (reason = 'User declined'): Promise<void> => {
-    if (settled) return;
+    if (settled || posting) return;
+    posting = true;
     setButtonsEnabled(false);
     const resolution: Cip30Resolution = { decision: 'rejected', reason };
     try {
@@ -323,6 +487,7 @@ export function renderCip30ApprovalModal(
         err instanceof Error ? err.message : 'Failed to post rejection.',
         true
       );
+      posting = false;
       if (!settled) setButtonsEnabled(true);
       return;
     }
@@ -330,16 +495,36 @@ export function renderCip30ApprovalModal(
   };
 
   const approve = async (): Promise<void> => {
-    if (settled) return;
+    if (settled || signing || posting) return;
+    if (decodeError) {
+      // Undecodable bytes can never be approved, programmatically or by click.
+      setStatus(
+        'Approval is disabled: the transaction bytes could not be decoded.',
+        true
+      );
+      return;
+    }
     setButtonsEnabled(false);
+    signing = true;
     setStatus('Signing…', false);
+    // The approval countdown stops once signing starts; a shorter backstop
+    // covers the sign-and-post leg instead.
+    if (timer !== undefined) window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      reject('Signing timed out').catch(() => undefined);
+    }, CIP30_APPROVAL_SIGNING_TIMEOUT_MS);
     let witness: unknown;
     try {
       witness = await signer(request);
+      if (settled || posting) return;
+      posting = true;
+      if (timer !== undefined) window.clearTimeout(timer);
     } catch (err) {
       // A signing failure (device error, proof generation) is surfaced and
       // the human may retry or reject — never auto-approve.
       setStatus(err instanceof Error ? err.message : 'Signing failed.', true);
+      signing = false;
+      posting = false;
       setButtonsEnabled(true);
       return;
     }
@@ -351,6 +536,8 @@ export function renderCip30ApprovalModal(
         err instanceof Error ? err.message : 'Failed to post approval.',
         true
       );
+      signing = false;
+      posting = false;
       setButtonsEnabled(true);
       return;
     }
@@ -372,7 +559,19 @@ export function renderCip30ApprovalModal(
     if (timer !== undefined) window.clearTimeout(timer);
     activeApprovalIds.delete(request.id);
     root.remove();
+    // Settle `done` so waiters never hang on a discarded modal.
+    if (!settled) {
+      settled = true;
+      const resolution: Cip30Resolution = { decision: 'rejected', reason: 'disposed' };
+      resolveDone?.(resolution);
+      deps.onResolved?.(resolution);
+    }
   };
+
+  if (decodeError) {
+    approveButton.disabled = true;
+    approveButton.title = 'Disabled: the transaction bytes could not be decoded';
+  }
 
   actions.appendChild(rejectButton);
   actions.appendChild(approveButton);
@@ -380,9 +579,10 @@ export function renderCip30ApprovalModal(
   card.appendChild(prompt);
   card.appendChild(originLabel);
   card.appendChild(origin);
+  if (peerEl) card.appendChild(peerEl);
   card.appendChild(badgeRow);
   card.appendChild(detailList);
-  if (scriptEl) card.appendChild(scriptEl);
+  if (payloadDetails) card.appendChild(payloadDetails);
   card.appendChild(transportEl);
   card.appendChild(status);
   card.appendChild(actions);
@@ -404,6 +604,9 @@ export async function showPendingCip30Request(
   fetchFn: typeof fetch = defaultFetch(),
   deps: Cip30ApprovalDeps = {}
 ): Promise<boolean> {
+  // One decision at a time: while a modal is on screen the watcher waits
+  // instead of stacking a second dialog over it.
+  if (anyActiveApprovalModal()) return false;
   const response = await fetchFn(CIP30_PENDING_ENDPOINT, {
     method: 'GET',
     headers: { 'X-Daedalus-Request': '1' },
@@ -415,6 +618,7 @@ export async function showPendingCip30Request(
     unknown
   >;
   const list = (body.pending ?? body.requests ?? []) as unknown[];
+  if (anyActiveApprovalModal()) return false;
   for (const raw of list) {
     if (!raw || typeof raw !== 'object') continue;
     const record = raw as Record<string, unknown>;

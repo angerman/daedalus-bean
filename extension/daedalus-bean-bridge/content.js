@@ -14,7 +14,11 @@
   var ALLOWED_METHODS = [
     'enable', 'isEnabled', 'getNetworkId', 'getBalance', 'getUtxos',
     'getCollateral', 'getUsedAddresses', 'getUnusedAddresses',
-    'getChangeAddress', 'getRewardAddresses', 'signTx', 'signData', 'submitTx'
+    'getChangeAddress', 'getRewardAddresses', 'getExtensions',
+    'getRegisteredPubStakeKeys',
+    'cip95.getPubDRepKey', 'cip95.getRegisteredPubStakeKeys',
+    'cip95.getUnregisteredPubStakeKeys', 'cip95.signData',
+    'signTx', 'signData', 'submitTx'
   ];
 
   function injectInpage() {
@@ -51,6 +55,7 @@
         method: data.method,
         nonce: data.nonce,
         params: data.params,
+        accountContext: data.accountContext,
         dAppOrigin: window.location.origin
       },
       function (response) {
@@ -59,13 +64,13 @@
           payload = {
             target: RESPONSE_TARGET,
             nonce: data.nonce,
-            error: { kind: 'APIError', code: -1, info: String(chrome.runtime.lastError.message || chrome.runtime.lastError) }
+            error: { kind: 'APIError', code: -2, info: String(chrome.runtime.lastError.message || chrome.runtime.lastError) }
           };
         } else if (!response || response.ok !== true) {
           payload = {
             target: RESPONSE_TARGET,
             nonce: data.nonce,
-            error: (response && response.error) || { kind: 'APIError', code: -1, info: 'No response from Daedalus Bean background' }
+            error: (response && response.error) || { kind: 'APIError', code: -2, info: 'No response from Daedalus Bean background' }
           };
         } else {
           payload = { target: RESPONSE_TARGET, nonce: data.nonce, result: response.result };

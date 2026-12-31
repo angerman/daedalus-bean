@@ -34,8 +34,6 @@ let
     if cfg.beanWalletPackage == null then "/nonexistent/bean-wallet.jar"
     else "${cfg.beanWalletPackage}/share/bean-wallet/bean-wallet.jar";
 
-  kalxasFor = net: cfg.kalxasEndpoints.${net};
-
   nodeServiceFor = net: "cardano-bean-${net}";
   walletServiceFor = net: "bean-wallet-${net}";
 
@@ -53,6 +51,7 @@ let
       echo "enabled networks: $ENABLED (default $ACTIVE_DEFAULT/$DEFAULT_MODE)" >&2
       exit 2
     }
+    if [ "''${1:-}" = --network ]; then shift; fi
     [ $# -ge 1 ] || usage
     NET=$1; shift
     MODE=$DEFAULT_MODE
@@ -86,7 +85,7 @@ let
       fi
       systemctl start "cardano-bean-$NET.service" "bean-wallet-$NET.service"
     else
-      echo "light-kalxas: $NET served by ${kalxasFor "mainnet"} (no local node started)"
+      echo "light-kalxas: $NET (no local node started)"
       systemctl stop "cardano-bean-$NET.service" 2>/dev/null || true
     fi
   '';
@@ -102,10 +101,17 @@ let
       magics = magics;
     });
 
+  # Whether the boot-time mode runs local nodes at all (P1-4): light-kalxas
+  # serves from the Kalxas read proxy with no local cardano-bean units.
+  fullNodeBoot = cfg.defaultMode == "full-node";
+
+  kalxasUrlsFlag = lib.concatStringsSep "," (lib.mapAttrsToList
+    (net: url: "${net}=${url}") cfg.kalxasEndpoints);
+
   perNetworkNodeService = net: {
     description = "Cardano Bean full node (${net}, magic ${toString magics.${net}})";
     after = [ "network.target" ];
-    wantedBy = lib.mkIf (net == cfg.activeNetwork && cfg.defaultMode == "full-node")
+    wantedBy = lib.mkIf (net == cfg.activeNetwork && fullNodeBoot)
       [ "multi-user.target" ];
     serviceConfig = {
       User = "cardano-bean";
@@ -114,12 +120,14 @@ let
       StateDirectoryMode = "0700";
       RuntimeDirectory = "cardano-bean-${net}";
       RuntimeDirectoryMode = "0750";
-      ExecStart = ''
-        ${cardanoBeanJar} --network ${net} --magic ${toString magics.${net}} \
-          --state-dir /var/lib/cardano-bean/${net} \
-          --socket /run/cardano-bean-${net}/node.socket \
-          --status-file /run/cardano-bean-${net}/status.json
-      '';
+      # Plain argv (no shell line-continuations: systemd splits ExecStart
+      # on whitespace, so a stray backslash would become a bogus argument).
+      ExecStart = lib.concatStringsSep " " [
+        cardanoBeanJar
+        "--network ${net}"
+        "--db-dir /var/lib/cardano-bean/${net}"
+        "--socket /run/cardano-bean-${net}/node.socket"
+      ];
       MemoryHigh = "1200M";
       MemoryMax = "1600M";
       Restart = "on-failure";
@@ -134,8 +142,11 @@ let
 
   perNetworkWalletService = net: {
     description = "Cardano Bean Wallet (${net}, /v2 + Daedalus Web Bridge)";
-    after = [ "${nodeServiceFor net}.service" ];
-    wants = [ "${nodeServiceFor net}.service" ];
+    # The local node is a hard boot dependency only in full-node mode
+    # (P1-4): light-kalxas boots no cardano-bean units, and the wallet
+    # must not order on (or pull in) a unit that will never run.
+    after = lib.optional fullNodeBoot "${nodeServiceFor net}.service";
+    wants = lib.optional fullNodeBoot "${nodeServiceFor net}.service";
     wantedBy = lib.mkIf (net == cfg.activeNetwork) [ "multi-user.target" ];
     serviceConfig = {
       User = "bean-wallet";
@@ -149,16 +160,20 @@ let
         "-XX:+UseSerialGC"
         "-Xms64m"
         "-Xmx320m"
+        "--enable-native-access=ALL-UNNAMED"
         "-jar ${beanWalletJar}"
         "serve"
         "--unix-socket /run/bean-wallet-${net}/http.sock"
+        "--require-auth --secure-cookies"
         "--network ${net}"
         "--magic ${toString magics.${net}}"
         "--node-socket /run/cardano-bean-${net}/node.socket"
         "--node-status-file /run/cardano-bean-${net}/status.json"
         "--vault-dir /var/lib/bean-wallet/${net}"
-        "--mode ${cfg.defaultMode}"
-        "--kalxas-base ${kalxasFor net}"
+        # ServeConfig.parse accepts --kalxas-urls (network=url,...); the
+        # non-existent --mode/--kalxas-base flags used to crash the wallet
+        # at startup with "unknown serve flag" (P1-3).
+        "--kalxas-urls ${kalxasUrlsFlag}"
         (if net == "mainnet" then "--no-hot-wallets" else "--allow-hot-wallets")
         "--ota-status-file ${cfg.otaStatusFile}"
         "--ota-bin ${cfg.otaBin}"
@@ -310,6 +325,16 @@ in
       {
         assertion = lib.all (net: cfg.kalxasEndpoints ? ${net}) networkIds;
         message = "services.beanDaedalus.multiNetwork.kalxasEndpoints must define all four networks.";
+      }
+      # Real package inputs are required (P0-1): with null packages the
+      # units would interpolate /nonexistent paths and fail only at boot.
+      {
+        assertion = cfg.cardanoBeanPackage != null;
+        message = "services.beanDaedalus.multiNetwork.cardanoBeanPackage must be set (off-box cardano-bean package).";
+      }
+      {
+        assertion = cfg.beanWalletPackage != null;
+        message = "services.beanDaedalus.multiNetwork.beanWalletPackage must be set (off-box bean-wallet package).";
       }
     ];
 

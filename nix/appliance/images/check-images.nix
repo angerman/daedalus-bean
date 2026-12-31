@@ -76,10 +76,31 @@ let
       (has "--renew-cert" (lib.concatStringsSep " "
         (lib.toList (c.systemd.services.daedalus-tailscale-cert-renew.serviceConfig.ExecStart or ""))))
       (c.networking.firewall.trustedInterfaces == [ "tailscale0" ])
-      # Persistent data contract.
+      # Persistent data contract: ONE DATA mount + subdir bind-mounts (P0-4).
+      # Required mounts (no nofail): absent DATA fails the boot closed.
+      (builtins.hasAttr "/var/lib/daedalus-data" c.fileSystems)
+      (c.fileSystems."/var/lib/daedalus-data".device == "/dev/disk/by-label/DATA")
+      (c.fileSystems."/var/lib/daedalus-data".fsType == "ext4")
+      (!builtins.elem "nofail" (c.fileSystems."/var/lib/daedalus-data".options or [ ]))
       (builtins.hasAttr "/var/lib/cardano-bean" c.fileSystems)
       (builtins.hasAttr "/var/lib/bean-wallet" c.fileSystems)
       (builtins.hasAttr "/var/lib/caddy" c.fileSystems)
+      (builtins.hasAttr "/var/lib/daedalus-ota" c.fileSystems)
+      (builtins.elem "bind" (c.fileSystems."/var/lib/cardano-bean".options or [ ]))
+      (builtins.elem "bind" (c.fileSystems."/var/lib/bean-wallet".options or [ ]))
+      (builtins.elem "bind" (c.fileSystems."/var/lib/caddy".options or [ ]))
+      (c.fileSystems."/var/lib/cardano-bean".device == "/var/lib/daedalus-data/cardano-bean")
+      (c.fileSystems."/var/lib/bean-wallet".device == "/var/lib/daedalus-data/bean-wallet")
+      (c.fileSystems."/var/lib/caddy".device == "/var/lib/daedalus-data/caddy")
+      (builtins.hasAttr "daedalus-data-dirs" c.systemd.services)
+      # Dropkey runs only on the mounted firmware partition (P1-2).
+      (c.systemd.services.daedalus-dropkey-ssh.unitConfig.RequiresMountsFor == "/boot/firmware")
+      (builtins.hasAttr "/boot/firmware" c.fileSystems)
+      (c.systemd.services.daedalus-tailscale-bootstrap.unitConfig.RequiresMountsFor == "/boot/firmware")
+      (c.systemd.services.daedalus-data-dirs.unitConfig.DefaultDependencies == false)
+      (has "bind 127.0.0.1" c.services.caddy.virtualHosts."https://localhost:8443".extraConfig)
+      # OTA healthcheck requires the node unit on these full-node images (P1-4).
+      (c.services.bean-daedalus-ota.nodeRequired == true)
       # zram + compressed sdImage.
       (c.services.zram-generator.enable == true)
       (c.sdImage.compressImage == true)

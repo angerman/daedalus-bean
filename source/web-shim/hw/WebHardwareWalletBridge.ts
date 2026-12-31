@@ -63,9 +63,12 @@ type NavigatorWithHw = Navigator & {
 
 type WebHidLike = {
   getDevices: () => Promise<Array<HidDeviceLike>>;
+  /* WebHID resolves requestDevice to the picked devices (empty when the
+   * picker is dismissed). Single-device resolutions are tolerated for
+   * test doubles that predate the array shape. */
   requestDevice: (options: {
     filters: Array<{ vendorId: number }>;
-  }) => Promise<HidDeviceLike>;
+  }) => Promise<Array<HidDeviceLike> | HidDeviceLike | null>;
   addEventListener?: (type: string, listener: (event: unknown) => void) => void;
   removeEventListener?: (
     type: string,
@@ -216,38 +219,89 @@ export const WEB_HARDWARE_WALLET_CHANNELS = [
 // Ledger HID framing (pure helpers, exercised directly by unit tests)
 // ---------------------------------------------------------------------------
 
+/**
+ * Frame one APDU into 64-byte HID packets using the Ledger layout
+ * (@ledgerhq/devices `hid-framing`): every block carries
+ * `[channel(2 BE), tag 0x05, sequence(2 BE)]`; block 0 additionally carries
+ * the APDU length `[len(2 BE), apdu...]` before the payload. Continuation
+ * blocks carry sequence numbers — never a repeated length.
+ */
 export function frameApdu(apdu: Uint8Array): Array<Uint8Array> {
-  const frames: Array<Uint8Array> = [];
+  const prefixed = new Uint8Array(2 + apdu.length);
+  prefixed[0] = (apdu.length >> 8) & 0xff;
+  prefixed[1] = apdu.length & 0xff;
+  prefixed.set(apdu, 2);
   const capacity = LEDGER_HID_PACKET_SIZE - LEDGER_HID_HEADER_SIZE;
-  for (let offset = 0; offset < apdu.length || frames.length === 0; ) {
-    const chunk = apdu.slice(offset, offset + capacity);
+  const blockCount = Math.max(1, Math.ceil(prefixed.length / capacity));
+  const padded = new Uint8Array(blockCount * capacity);
+  padded.set(prefixed);
+  const frames: Array<Uint8Array> = [];
+  for (let sequence = 0; sequence < blockCount; sequence += 1) {
     const frame = new Uint8Array(LEDGER_HID_PACKET_SIZE);
     frame[0] = (LEDGER_HID_CHANNEL >> 8) & 0xff;
     frame[1] = LEDGER_HID_CHANNEL & 0xff;
     frame[2] = LEDGER_HID_TAG;
-    frame[3] = (apdu.length >> 8) & 0xff;
-    frame[4] = apdu.length & 0xff;
-    frame.set(chunk, LEDGER_HID_HEADER_SIZE);
+    frame[3] = (sequence >> 8) & 0xff;
+    frame[4] = sequence & 0xff;
+    frame.set(
+      padded.slice(sequence * capacity, (sequence + 1) * capacity),
+      LEDGER_HID_HEADER_SIZE
+    );
     frames.push(frame);
-    offset += chunk.length;
-    if (chunk.length === 0) break;
   }
   return frames;
 }
 
-export function deframeHidFrame(frame: Uint8Array): {
+export type DeframedHidFrame = {
   channel: number;
   tag: number;
-  totalLength: number;
+  sequence: number;
+  /** Total response length, announced by the first frame only. */
+  totalLength: number | null;
   payload: Uint8Array;
-} {
-  if (frame.length < LEDGER_HID_HEADER_SIZE) {
+};
+
+/**
+ * Validate one response block against its expected sequence number.
+ * The first block announces the total length at bytes 5-6 with payload from
+ * byte 7; continuation blocks carry payload from byte 5.
+ */
+export function deframeHidFrame(
+  frame: Uint8Array,
+  expectedSequence: number,
+  isFirst: boolean
+): DeframedHidFrame {
+  if (frame.length < LEDGER_HID_HEADER_SIZE + 2) {
     throw new Error('Ledger HID frame too short');
   }
+  const channel = (frame[0] << 8) | frame[1];
+  if (channel !== LEDGER_HID_CHANNEL) {
+    throw new Error('Ledger HID frame has an unexpected channel');
+  }
+  const tag = frame[2];
+  if (tag !== LEDGER_HID_TAG) {
+    throw new Error('Ledger HID frame has an unexpected tag');
+  }
+  const sequence = (frame[3] << 8) | frame[4];
+  if (sequence !== expectedSequence) {
+    throw new Error(
+      `Ledger HID frame has sequence ${sequence}, expected ${expectedSequence}`
+    );
+  }
+  if (isFirst) {
+    return {
+      channel,
+      tag,
+      sequence,
+      totalLength: (frame[5] << 8) | frame[6],
+      payload: frame.slice(LEDGER_HID_HEADER_SIZE + 2),
+    };
+  }
   return {
-    channel: (frame[0] << 8) | frame[1],
-    tag: frame[2],
-    totalLength: (frame[3] << 8) | frame[4],
+    channel,
+    tag,
+    sequence,
+    totalLength: null,
     payload: frame.slice(LEDGER_HID_HEADER_SIZE),
   };
 }
@@ -259,16 +313,26 @@ export function deframeHidFrame(frame: Uint8Array): {
  */
 export function reassembleHidFrames(frames: Array<Uint8Array>): Uint8Array {
   if (frames.length === 0) return new Uint8Array(0);
-  const totalLength = deframeHidFrame(frames[0]).totalLength;
+  const first = deframeHidFrame(frames[0], 0, true);
+  if (first.totalLength === null) {
+    throw new Error('Ledger HID response is missing its length prefix');
+  }
+  const totalLength = first.totalLength;
+  const parts: Array<Uint8Array> = [first.payload];
+  for (let sequence = 1; sequence < frames.length; sequence += 1) {
+    parts.push(deframeHidFrame(frames[sequence], sequence, false).payload);
+  }
   const joined = new Uint8Array(
-    frames.reduce((sum, f) => sum + Math.max(0, f.length - LEDGER_HID_HEADER_SIZE), 0)
+    parts.reduce((sum, p) => sum + p.length, 0)
   );
   let offset = 0;
-  frames.forEach((frame) => {
-    const { payload } = deframeHidFrame(frame);
-    joined.set(payload, offset);
-    offset += payload.length;
+  parts.forEach((part) => {
+    joined.set(part, offset);
+    offset += part.length;
   });
+  if (joined.length < totalLength) {
+    throw new Error('Ledger HID response is shorter than announced');
+  }
   return joined.slice(0, totalLength);
 }
 
@@ -455,8 +519,44 @@ export class WebLedgerTransport {
     this.pendingFrames = [];
   }
 
-  setScrambleKey(): void {
+  setScrambleKey(_key?: string): void {
     // Scramble keys are a node-hid transport concern; WebHID needs none.
+    void _key;
+  }
+
+  private appApiLock: string | null = null;
+
+  /**
+   * @ledgerhq/hw-transport interface required by the
+   * @cardano-foundation Ada class: serializes app API calls so APDU
+   * sequences from concurrent callers cannot interleave on the wire.
+   */
+  decorateAppAPIMethods(
+    self: Record<string, unknown>,
+    methods: Array<string>,
+    scrambleKey?: string
+  ): void {
+    for (const methodName of methods) {
+      const original = self[methodName];
+      if (typeof original !== 'function') continue;
+      const transport = this;
+      self[methodName] = async function (...args: Array<unknown>) {
+        if (transport.appApiLock) {
+          throw new Error(
+            `Ledger device is busy (lock ${transport.appApiLock})`
+          );
+        }
+        transport.appApiLock = methodName;
+        try {
+          transport.setScrambleKey(scrambleKey);
+          return await (
+            original as (...callArgs: Array<unknown>) => Promise<unknown>
+          ).apply(self, args);
+        } finally {
+          transport.appApiLock = null;
+        }
+      };
+    }
   }
 
   private async writeFrame(frame: Uint8Array): Promise<void> {
@@ -517,13 +617,19 @@ export class WebLedgerTransport {
     const frames: Array<Uint8Array> = [];
     let totalLength = -1;
     let received = 0;
+    let sequence = 0;
     while (totalLength < 0 || received < totalLength) {
       const frame = await this.readFrame();
-      if (frames.length === 0) {
-        totalLength = deframeHidFrame(frame).totalLength;
+      const deframed = deframeHidFrame(frame, sequence, sequence === 0);
+      if (sequence === 0) {
+        if (deframed.totalLength === null) {
+          throw new Error('Ledger HID response is missing its length prefix');
+        }
+        totalLength = deframed.totalLength;
       }
       frames.push(frame);
-      received += Math.max(0, frame.length - LEDGER_HID_HEADER_SIZE);
+      received += deframed.payload.length;
+      sequence += 1;
     }
     return parseApduResponse(reassembleHidFrames(frames));
   }
@@ -610,13 +716,25 @@ async function ensureLedgerTransport(request?: {
   }
 
   // User-gesture pairing (must be called from a click/activation handler).
-  const device = nav.hid
-    ? await nav.hid.requestDevice({
-        filters: [{ vendorId: LEDGER_VENDOR_ID }],
-      })
-    : await (nav.usb as WebUsbLike).requestDevice({
-        filters: [{ vendorId: LEDGER_VENDOR_ID }],
-      });
+  // WebHID requestDevice resolves to an ARRAY of picked devices (possibly
+  // empty when the picker is dismissed); WebUSB resolves to one device.
+  if (nav.hid) {
+    const picked = await nav.hid.requestDevice({
+      filters: [{ vendorId: LEDGER_VENDOR_ID }],
+    });
+    const devices = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    const device = devices[0];
+    if (!device) {
+      throw new Error('No Ledger device selected');
+    }
+    return openLedgerDevice(device, kind);
+  }
+  const device = await (nav.usb as WebUsbLike).requestDevice({
+    filters: [{ vendorId: LEDGER_VENDOR_ID }],
+  });
+  if (!device) {
+    throw new Error('No Ledger device selected');
+  }
   return openLedgerDevice(device, kind);
 }
 
@@ -681,23 +799,21 @@ async function loadTrezorConnect(): Promise<TrezorConnectLike | null> {
   }
   if (cachedTrezorConnect) return cachedTrezorConnect;
 
-  // '@trezor/connect-web' is tried first (same API, browser-oriented entry);
-  // the installed '@trezor/connect' package ships a browser build and is the
-  // fallback so no extra dependency is required.
-  const specifiers = ['@trezor/connect-web', '@trezor/connect'];
-  for (const specifier of specifiers) {
-    try {
-      const mod = (await import(
-        /* webpackIgnore: true */ specifier
-      )) as { default?: TrezorConnectLike } & TrezorConnectLike;
-      const candidate = (mod.default || mod) as TrezorConnectLike;
-      if (candidate && typeof candidate.init === 'function') {
-        cachedTrezorConnect = candidate;
-        return candidate;
-      }
-    } catch {
-      // Try the next specifier / fall through to null.
+  // Bundled at build time: the installed '@trezor/connect' package maps its
+  // browser entries via the `browser` field, so the web bundle resolves this
+  // without runtime bare specifiers. (The deprecated '@trezor/connect-web'
+  // entry is not a dependency and must not be referenced.)
+  try {
+    const mod = (await import('@trezor/connect')) as unknown as {
+      default?: TrezorConnectLike;
+    } & TrezorConnectLike;
+    const candidate = (mod.default || mod) as TrezorConnectLike;
+    if (candidate && typeof candidate.init === 'function') {
+      cachedTrezorConnect = candidate;
+      return candidate;
     }
+  } catch {
+    // Fall through to null: Suite/Bridge injection remains the primary path.
   }
   return null;
 }
@@ -1061,7 +1177,10 @@ export const WebHardwareWalletBridge = {
   async signTransactionTrezor(request: unknown): Promise<unknown> {
     const trezor = await requireTrezorConnect();
     await initTrezorImpl();
-    return trezor.cardanoSignTransaction(request);
+    return assertTrezorSuccess(
+      await trezor.cardanoSignTransaction(request),
+      'TrezorConnect.cardanoSignTransaction()'
+    );
   },
 
   async deriveXpub(request: {

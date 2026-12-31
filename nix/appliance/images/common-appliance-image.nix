@@ -10,10 +10,21 @@
 #   services.bean-daedalus.daedalusWebPackage / .beanWalletPackage
 # Board modules include nixpkgs' sd-image.nix before this file so the
 # sdImage.* options exist.
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, options, ... }:
 
 let
   cfg = config.services.bean-daedalus-image;
+
+  # Light-kalxas boots no local cardano-bean units (multi-network module),
+  # so the OTA healthcheck must not require the node unit there (P1-4).
+  # The guard reads the multi-network options only when that module is
+  # imported; standalone images always require the node.
+  multiNetworkActive =
+    if (options.services.beanDaedalus or { }) ? multiNetwork
+    then
+      config.services.beanDaedalus.multiNetwork.enable
+      && config.services.beanDaedalus.multiNetwork.defaultMode == "light-kalxas"
+    else false;
   python = pkgs.python3.withPackages (_: [ ]);
 
   tty1Display = pkgs.writeShellScriptBin "daedalus-tty1-display" ''
@@ -79,6 +90,7 @@ in
   ];
 
   config = {
+    system.stateVersion = lib.mkDefault "25.11";
     networking.hostName = lib.mkDefault cfg.board;
 
     # --- Appliance stack -----------------------------------------------------
@@ -100,25 +112,84 @@ in
       enable = true;
       currentVersion = lib.mkDefault cfg.imageVersion;
       nodeServiceName = lib.mkDefault config.services.bean-daedalus.nodeServiceName;
+      # No local node boots in light-kalxas mode: skip the node unit in
+      # the post-boot healthcheck instead of reboot-looping (P1-4).
+      nodeRequired = lib.mkDefault (!multiNetworkActive);
     };
     services.bean-daedalus-dropkey-sshd.enable = true;
     services.bean-daedalus-tailscale.enable = true;
 
-    # --- Persistent data contract (separate DATA partition) ------------------
-    fileSystems."/var/lib/cardano-bean" = {
+    # --- Persistent data contract: ONE DATA mount + subdir bind-mounts --------
+    # The DATA partition is mounted exactly once at /var/lib/daedalus-data;
+    # every state dir bind-mounts a subdirectory of it (P0-4). All mounts
+    # are required: an absent DATA partition fails the boot closed instead
+    # of silently running stateless on the SD rootfs (which an OTA
+    # generation swap would then wipe). The partition must exist formatted
+    # as ext4 with the configured label; see README provisioning.
+    fileSystems."/var/lib/daedalus-data" = {
       device = cfg.dataDevice;
       fsType = "ext4";
-      options = [ "nofail" ];
+    };
+    fileSystems."/var/lib/cardano-bean" = {
+      device = "/var/lib/daedalus-data/cardano-bean";
+      fsType = "none";
+      options = [
+        "bind"
+        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
+        "x-systemd.after=daedalus-data-dirs.service"
+        "x-systemd.requires=daedalus-data-dirs.service"
+      ];
     };
     fileSystems."/var/lib/bean-wallet" = {
-      device = cfg.dataDevice;
-      fsType = "ext4";
-      options = [ "nofail" ];
+      device = "/var/lib/daedalus-data/bean-wallet";
+      fsType = "none";
+      options = [
+        "bind"
+        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
+        "x-systemd.after=daedalus-data-dirs.service"
+        "x-systemd.requires=daedalus-data-dirs.service"
+      ];
     };
     fileSystems."/var/lib/caddy" = {
-      device = cfg.dataDevice;
-      fsType = "ext4";
-      options = [ "nofail" ];
+      device = "/var/lib/daedalus-data/caddy";
+      fsType = "none";
+      options = [
+        "bind"
+        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
+        "x-systemd.after=daedalus-data-dirs.service"
+        "x-systemd.requires=daedalus-data-dirs.service"
+      ];
+    };
+    fileSystems."/var/lib/daedalus-ota" = {
+      device = "/var/lib/daedalus-data/daedalus-ota";
+      fsType = "none";
+      options = [
+        "bind"
+        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
+        "x-systemd.after=daedalus-data-dirs.service"
+        "x-systemd.requires=daedalus-data-dirs.service"
+      ];
+    };
+    # The bind sources live ON the DATA filesystem, so they must be
+    # created after the DATA mount and before local-fs resolves the binds.
+    systemd.services.daedalus-data-dirs = {
+      description = "Create DATA subdirectories for appliance bind-mounts";
+      after = [ "var-lib-daedalus\\x2ddata.mount" ];
+      before = [ "local-fs.target" ];
+      wantedBy = [ "local-fs.target" ];
+      # Mount preparation precedes local-fs and basic.target.
+      unitConfig.DefaultDependencies = false;
+      unitConfig.RequiresMountsFor = "/var/lib/daedalus-data";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${pkgs.coreutils}/bin/mkdir -p /var/lib/daedalus-data/cardano-bean /var/lib/daedalus-data/bean-wallet /var/lib/daedalus-data/caddy /var/lib/daedalus-data/daedalus-ota";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        ReadWritePaths = [ "/var/lib/daedalus-data" ];
+      };
     };
     # bean-wallet vault stays 0700 bean-wallet (StateDirectoryMode in the
     # bean-daedalus module), regardless of the shared DATA filesystem.

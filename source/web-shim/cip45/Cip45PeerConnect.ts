@@ -16,19 +16,31 @@
 
 import {
   Cip30Error,
+  internalError,
   declinedError,
   invalidRequest,
   isSigningMethod,
+  toCip30Method,
   validateApprovalRequest,
   validateMethodParams,
   type Cip30ApprovalRequest,
+  type Cip30Extension,
   type Cip30Method,
 } from '../cip30/Cip30Contract';
+import { createWebRtcTransport } from './PeerJsTransport';
 import { renderCip30ApprovalModal } from '../cip30/Cip30ApprovalModal';
 
 export type Cip45Pairing = {
-  /** dApp identifier from the QR payload (`dAppIdentifier`). */
-  dAppIdentifier: string;
+  /**
+   * CIP-45 peer identifier: the remote Ed25519 public key (hex) from the
+   * standard `web+cardano://connect/v1?identifier=<public_key>` URI. Legacy
+   * `dAppIdentifier` payloads carry a text label instead (see `label`).
+   */
+  identifier: string;
+  /** Human label for the peer (legacy `dAppIdentifier`), shown to the operator. */
+  label?: string;
+  /** Optional website origin of the peer dApp, when the dApp declares one. */
+  websiteOrigin?: string;
   /** Remote peer id, when the transport assigns one. */
   peerId?: string;
   /** Signaling trackers (ws/wss URLs). */
@@ -39,6 +51,8 @@ export type Cip45Pairing = {
   pubkey?: string;
 };
 
+export type Cip45ConnectionState = 'idle' | 'connecting' | 'connected' | 'closed';
+
 export type Cip45RpcRequest = {
   id: string | number;
   method: Cip30Method;
@@ -46,7 +60,7 @@ export type Cip45RpcRequest = {
 };
 
 export type Cip45RpcResponse = {
-  id: string | number;
+  id: string | number | null;
   result?: unknown;
   error?: { kind: string; code: number; info: string };
 };
@@ -54,6 +68,7 @@ export type Cip45RpcResponse = {
 export type Cip45Channel = {
   send: (data: string) => void;
   onMessage: (listener: (data: string) => void) => void;
+  onClose?: (listener: () => void) => void;
   close: () => void;
 };
 
@@ -69,6 +84,8 @@ export type Cip45Handlers = {
       | {
           method: Cip30Method;
           dAppOrigin: string;
+          /** Pairing label/identifier (present on peer transports only). */
+          peerLabel?: string;
           params: Record<string, unknown>;
         }
   ) => Promise<unknown>;
@@ -81,6 +98,7 @@ export type Cip45Handlers = {
 };
 
 const CIP45_URI_PREFIX = 'web+cardano://connect';
+const CIP45_URI_VERSIONED_PREFIX = 'web+cardano://connect/v1';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -109,22 +127,50 @@ function toTrackerList(value: unknown): string[] {
 }
 
 function pairingFromRecord(record: Record<string, unknown>): Cip45Pairing {
-  const dAppIdentifier =
-    record.dAppIdentifier ?? record.dappIdentifier ?? record.identifier;
-  if (typeof dAppIdentifier !== 'string' || dAppIdentifier.trim() === '') {
-    throw invalidRequest('CIP-45 pairing requires a dAppIdentifier');
+  // Standard form first: `identifier` is the remote Ed25519 public key (hex).
+  const identifier = record.identifier;
+  const label =
+    record.dAppIdentifier ?? record.dappIdentifier ?? record.label ?? null;
+  const websiteOrigin =
+    record.websiteOrigin ?? record.origin ?? record.website ?? null;
+  if (typeof identifier === 'string' && identifier.trim() !== '') {
+    const pairing: Cip45Pairing = {
+      identifier: identifier.trim(),
+      tracker: toTrackerList(record.tracker ?? record.trackers),
+    };
+    if (typeof label === 'string' && label.trim() !== '') pairing.label = label.trim();
+    if (typeof websiteOrigin === 'string' && websiteOrigin.trim() !== '') {
+      pairing.websiteOrigin = websiteOrigin.trim();
+    }
+    if (typeof record.peerId === 'string' && record.peerId !== '')
+      pairing.peerId = record.peerId;
+    if (typeof record.seed === 'string' && record.seed !== '')
+      pairing.seed = record.seed;
+    if (typeof record.pubkey === 'string' && record.pubkey !== '')
+      pairing.pubkey = record.pubkey;
+    return pairing;
   }
-  const pairing: Cip45Pairing = {
-    dAppIdentifier: dAppIdentifier.trim(),
-    tracker: toTrackerList(record.tracker ?? record.trackers),
-  };
-  if (typeof record.peerId === 'string' && record.peerId !== '')
-    pairing.peerId = record.peerId;
-  if (typeof record.seed === 'string' && record.seed !== '')
-    pairing.seed = record.seed;
-  if (typeof record.pubkey === 'string' && record.pubkey !== '')
-    pairing.pubkey = record.pubkey;
-  return pairing;
+  // Legacy form: a `dAppIdentifier` text label with no key identifier.
+  if (typeof label === 'string' && label.trim() !== '') {
+    const pairing: Cip45Pairing = {
+      identifier: `label:${label.trim()}`,
+      label: label.trim(),
+      tracker: toTrackerList(record.tracker ?? record.trackers),
+    };
+    if (typeof websiteOrigin === 'string' && websiteOrigin.trim() !== '') {
+      pairing.websiteOrigin = websiteOrigin.trim();
+    }
+    if (typeof record.peerId === 'string' && record.peerId !== '')
+      pairing.peerId = record.peerId;
+    if (typeof record.seed === 'string' && record.seed !== '')
+      pairing.seed = record.seed;
+    if (typeof record.pubkey === 'string' && record.pubkey !== '')
+      pairing.pubkey = record.pubkey;
+    return pairing;
+  }
+  throw invalidRequest(
+    'CIP-45 pairing requires an identifier (web+cardano://connect/v1?identifier=<public_key>)'
+  );
 }
 
 /**
@@ -152,11 +198,19 @@ export function parseCip45PairingUri(input: unknown): Cip45Pairing {
     return pairingFromRecord(parsed);
   }
   if (text.startsWith(CIP45_URI_PREFIX)) {
-    const query = text.slice(CIP45_URI_PREFIX.length).replace(/^\?/, '');
+    // Standard: web+cardano://connect/v1?identifier=<public_key>; legacy
+    // unversioned URIs carry dAppIdentifier instead.
+    if (!/^web\+cardano:\/\/connect(?:\/v1)?\?/.test(text)) throw invalidRequest('Invalid CIP-45 pairing path');
+    const versioned = text.startsWith(CIP45_URI_VERSIONED_PREFIX);
+    const prefix = versioned ? CIP45_URI_VERSIONED_PREFIX : CIP45_URI_PREFIX;
+    const query = text.slice(prefix.length).replace(/^\?/, '');
     const params = new URLSearchParams(query);
     const record: Record<string, unknown> = {
+      identifier: params.get('identifier') ?? undefined,
       dAppIdentifier:
-        params.get('dAppIdentifier') ?? params.get('dappIdentifier'),
+        params.get('dAppIdentifier') ?? params.get('dappIdentifier') ?? undefined,
+      websiteOrigin:
+        params.get('websiteOrigin') ?? params.get('origin') ?? undefined,
       peerId: params.get('peerId') ?? undefined,
       seed: params.get('seed') ?? undefined,
       pubkey: params.get('pubkey') ?? undefined,
@@ -178,69 +232,35 @@ export function parseCip45PairingUri(input: unknown): Cip45Pairing {
   );
 }
 
+/**
+ * Build the standard pairing URI: `web+cardano://connect/v1?identifier=…`.
+ * Legacy labels ride `dAppIdentifier`; the declared website origin (when the
+ * dApp provides one) rides `websiteOrigin`.
+ */
 export function buildCip45PairingUri(pairing: Cip45Pairing): string {
   const params = new URLSearchParams();
-  params.set('dAppIdentifier', pairing.dAppIdentifier);
+  if (!pairing.identifier.startsWith('label:')) {
+    params.set('identifier', pairing.identifier);
+  }
+  if (pairing.label) params.set('dAppIdentifier', pairing.label);
+  if (pairing.websiteOrigin) params.set('websiteOrigin', pairing.websiteOrigin);
   if (pairing.peerId) params.set('peerId', pairing.peerId);
   pairing.tracker.forEach((tracker) => params.append('tracker', tracker));
   if (pairing.seed) params.set('seed', pairing.seed);
   if (pairing.pubkey) params.set('pubkey', pairing.pubkey);
-  return `${CIP45_URI_PREFIX}?${params.toString()}`;
-}
-
-/** Minimal structural view of RTCPeerConnection used by the WebRTC adapter. */
-export type RtcPeerConnectionLike = {
-  createDataChannel: (label: string) => RtcDataChannelLike;
-  createOffer: () => Promise<unknown>;
-  setLocalDescription: (description: unknown) => Promise<void>;
-  close: () => void;
-  ondatachannel: ((event: { channel: RtcDataChannelLike }) => void) | null;
-};
-
-export type RtcDataChannelLike = {
-  send: (data: string) => void;
-  close: () => void;
-  onmessage: ((event: { data: string }) => void) | null;
-  onopen: (() => void) | null;
-};
-
-export type RtcPeerConnectionFactory = () => RtcPeerConnectionLike;
-
-/**
- * Real WebRTC transport over an injected RTCPeerConnection factory
- * (defaults to the browser global). Signaling itself (tracker handshake /
- * SDP exchange) is the dApp's CIP-45 tracker concern; this adapter owns
- * the data-channel lifecycle once a peer connection exists.
- */
-export function createWebRtcTransport(
-  peerConnectionFactory: RtcPeerConnectionFactory = () =>
-    new RTCPeerConnection() as unknown as RtcPeerConnectionLike
-): Cip45Transport {
-  return {
-    async connect(): Promise<Cip45Channel> {
-      const pc = peerConnectionFactory();
-      const channel = pc.createDataChannel('cip45');
-      await pc.setLocalDescription(await pc.createOffer());
-      return {
-        send: (data: string) => channel.send(data),
-        onMessage: (listener: (data: string) => void) => {
-          channel.onmessage = (event) => listener(String(event.data));
-        },
-        close: () => {
-          try {
-            channel.close();
-          } finally {
-            pc.close();
-          }
-        },
-      };
-    },
-  };
+  return `${CIP45_URI_VERSIONED_PREFIX}?${params.toString()}`;
 }
 
 export class Cip45PeerConnect {
   private channel: Cip45Channel | null = null;
   private pairing: Cip45Pairing | null = null;
+  private state: Cip45ConnectionState = 'idle';
+  /** Generation counter: superseded connect() attempts never attach. */
+  private generation = 0;
+  private pending = new Set<string | number>();
+  private paired = false;
+  /** Extensions negotiated for the current pairing (cleared on disconnect). */
+  private enabledExtensions: Cip30Extension[] = [];
 
   constructor(
     private readonly transport: Cip45Transport,
@@ -248,7 +268,15 @@ export class Cip45PeerConnect {
   ) {}
 
   get isConnected(): boolean {
-    return this.channel !== null;
+    return this.state === 'connected' && this.channel !== null;
+  }
+
+  get connectionState(): Cip45ConnectionState {
+    return this.state;
+  }
+
+  get enabledExtensionList(): Cip30Extension[] {
+    return [...this.enabledExtensions];
   }
 
   getPairing(): Cip45Pairing | null {
@@ -257,33 +285,85 @@ export class Cip45PeerConnect {
       : null;
   }
 
+  /**
+   * The origin attributed to peer frames: the declared website origin when
+   * the dApp provided one, otherwise the pairing-scoped fallback. The peer
+   * label/identifier is always carried separately (see peerLabelFor) so the
+   * operator sees the same peer on reads and on approvals.
+   */
+  peerOriginFor(pairing: Cip45Pairing): string {
+    return pairing.websiteOrigin ?? 'https://cip45.invalid';
+  }
+
+  peerLabelFor(pairing: Cip45Pairing): string {
+    return pairing.label ?? pairing.identifier;
+  }
+
   async connect(
     input: string | Cip45Pairing | Record<string, unknown>
   ): Promise<Cip45Pairing> {
     const pairing = parseCip45PairingUri(input as string);
     this.disconnect();
-    const channel = await this.transport.connect(pairing);
+    this.pairing = null;
+    this.state = 'connecting';
+    const generation = ++this.generation;
+    let channel: Cip45Channel;
+    try {
+      channel = await this.transport.connect(pairing);
+    } catch (err) {
+      if (this.generation === generation) this.state = 'idle';
+      throw err;
+    }
+    if (this.generation !== generation) {
+      // A newer connect() superseded this attempt: drop the stale channel.
+      try {
+        channel.close();
+      } catch {
+        // Closing twice must stay a no-op.
+      }
+      throw invalidRequest('CIP-45 connection superseded by a newer attempt');
+    }
     this.pairing = pairing;
     this.channel = channel;
+    this.enabledExtensions = [];
+    this.state = 'connected';
     channel.onMessage((data) => {
-      this.handleIncoming(data).catch(() => undefined);
+      if (this.channel === channel) this.handleIncoming(data).catch(() => undefined);
     });
+    if (channel.onClose) {
+      channel.onClose(() => {
+        if (this.channel === channel) this.disconnect();
+      });
+    }
     return pairing;
   }
 
   /** Attach a pre-built channel (used by transports/tests that own setup). */
   attachChannel(channel: Cip45Channel, pairing?: Cip45Pairing): void {
     this.disconnect();
+    ++this.generation;
     this.channel = channel;
     this.pairing = pairing ?? this.pairing;
+    this.enabledExtensions = [];
+    this.state = 'connected';
     channel.onMessage((data) => {
-      this.handleIncoming(data).catch(() => undefined);
+      if (this.channel === channel) this.handleIncoming(data).catch(() => undefined);
     });
+    if (channel.onClose) {
+      channel.onClose(() => {
+        if (this.channel === channel) this.disconnect();
+      });
+    }
   }
 
   disconnect(): void {
+    ++this.generation;
+    this.pending = new Set();
+    this.paired = false;
     const channel = this.channel;
     this.channel = null;
+    this.enabledExtensions = [];
+    if (this.state !== 'idle') this.state = 'closed';
     if (channel) {
       try {
         channel.close();
@@ -298,6 +378,7 @@ export class Cip45PeerConnect {
   revoke(): void {
     this.disconnect();
     this.pairing = null;
+    this.state = 'idle';
   }
 
   /**
@@ -305,12 +386,16 @@ export class Cip45PeerConnect {
    * the response frame (also sent on the channel when connected).
    * Signing methods fail closed without an approval callback.
    */
-  async handleIncoming(raw: string): Promise<Cip45RpcResponse> {
+  async handleIncoming(raw: string, send = true): Promise<Cip45RpcResponse> {
+    const generation = this.generation;
+    const pending = this.pending;
+    const respond = (id: string | number | null, error: Cip30Error | null, result?: unknown) =>
+      this.respondAndReturn(id, error, result, send ? generation : -1);
     let frame: unknown;
     try {
       frame = JSON.parse(raw);
     } catch {
-      return this.respondAndReturn(
+      return respond(
         null,
         invalidRequest('CIP-45 frame is not valid JSON')
       );
@@ -321,7 +406,7 @@ export class Cip45PeerConnect {
         (typeof frame.id === 'string' || typeof frame.id === 'number')
           ? frame.id
           : null;
-      return this.respondAndReturn(
+      return respond(
         id,
         invalidRequest('CIP-45 frame requires an id and method')
       );
@@ -332,61 +417,114 @@ export class Cip45PeerConnect {
         : null
     ) as string | number | null;
 
+    if (id === null || id === '' || (typeof id === 'number' && !Number.isSafeInteger(id)) ||
+        (frame.params !== undefined && !isRecord(frame.params)) || pending.has(id)) {
+      return respond(id, invalidRequest('Missing or duplicate id, or invalid params'));
+    }
+    pending.add(id);
     try {
-      const method = frame.method as Cip30Method;
+      // Validate the RPC envelope before dispatch: unknown methods are
+      // InvalidRequest, never silent no-ops; missing ids stay null so the
+      // peer can still correlate the error frame.
+      const method = toCip30Method(frame.method);
       const params = validateMethodParams(
         method,
         isRecord(frame.params) ? { ...frame.params } : {}
       );
-      const dAppOrigin = this.pairing?.dAppIdentifier ?? 'cip45-peer';
+      const pairing = this.pairing;
+      const dAppOrigin = pairing ? this.peerOriginFor(pairing) : 'https://cip45.invalid';
+      const peerLabel = pairing ? this.peerLabelFor(pairing) : 'cip45-peer';
+
+      // PeerConnect injects enable() on the dApp side. Its first real RPC
+      // must still obtain an explicit operator decision on the wallet side.
+      if (!this.paired && method !== 'enable' && dAppOrigin.endsWith('.cip45.invalid')) {
+        const grant = await this.handleIncoming(JSON.stringify({
+          id: crypto.randomUUID(), method: 'enable', params: { extensions: [{ cip: 95 }] },
+        }), false);
+        if (grant.error) return respond(id, new Cip30Error(grant.error.kind as Cip30Error['kind'], grant.error.code, grant.error.info));
+        if (generation !== this.generation) throw internalError('Peer disconnected');
+      }
+      if (method === 'getExtensions') {
+        return respond(id, null, [...this.enabledExtensions]);
+      }
+      if (
+        method === 'cip95.signData' ||
+        method === 'cip95.getPubDRepKey' ||
+        method === 'cip95.getRegisteredPubStakeKeys' ||
+        method === 'cip95.getUnregisteredPubStakeKeys' ||
+        method === 'getRegisteredPubStakeKeys'
+      ) {
+        if (!this.enabledExtensions.some((e) => e.cip === 95)) {
+          return respond(
+            id,
+            new Cip30Error('APIError', -3, 'CIP-95 extension is not enabled for this peer')
+          );
+        }
+      }
 
       if (isSigningMethod(method)) {
         const approvalRequest = validateApprovalRequest({
           id: String(id ?? 'cip45-request'),
           method,
-          dAppOrigin: dAppOrigin.startsWith('http')
-            ? dAppOrigin
-            : 'https://cip45.invalid',
+          dAppOrigin,
+          peerLabel,
           params,
         });
         // The approval callback is the Cip30ApprovalModal boundary in the
-        // appliance UI; peer-supplied frames carry no origin of their own,
-        // so the validated request keeps the pairing identifier visible.
+        // appliance UI; the validated request carries the pairing label and
+        // declared website origin separately so the operator sees the same
+        // peer on reads and on approvals.
         if (!this.handlers.onApprove) {
-          return this.respondAndReturn(id, declinedError(method));
+          return respond(id, declinedError(method));
         }
         const approved = await this.handlers.onApprove(approvalRequest);
-        if (!approved) return this.respondAndReturn(id, declinedError(method));
+        if (generation !== this.generation) throw internalError('Peer disconnected');
+        if (!approved) return respond(id, declinedError(method));
         const result = await this.handlers.onRequest(approvalRequest);
-        return this.respondAndReturn(id, null, result);
+        if (generation !== this.generation) throw internalError('Peer disconnected');
+        if (method === 'enable') {
+          this.paired = true;
+          // Negotiated extensions take effect only on approval: a declined
+          // enable leaves no capabilities behind. validateMethodParams has
+          // already reduced the request to the negotiated subset.
+          const negotiated = (params as { extensions?: Cip30Extension[] }).extensions;
+          this.enabledExtensions = Array.isArray(negotiated)
+            ? negotiated.filter((e) => e && typeof e.cip === 'number')
+            : [];
+        }
+        return respond(id, null, result);
       }
 
       const result = await this.handlers.onRequest({
         method,
         dAppOrigin,
+        peerLabel,
         params,
       });
-      return this.respondAndReturn(id, null, result);
+      return respond(id, null, result);
     } catch (err) {
       const cip30Error =
         err instanceof Cip30Error
           ? err
-          : invalidRequest(
+          : internalError(
               err instanceof Error ? err.message : 'CIP-45 dispatch failed'
             );
-      return this.respondAndReturn(id, cip30Error);
+      return respond(id, cip30Error);
+    } finally {
+      pending.delete(id);
     }
   }
 
   private respondAndReturn(
     id: string | number | null,
     error: Cip30Error | null,
-    result?: unknown
+    result: unknown,
+    generation: number
   ): Cip45RpcResponse {
     const response: Cip45RpcResponse = error
       ? { id: id as string | number, error: error.toPayload() }
       : { id: id as string | number, result };
-    if (this.channel) {
+    if (this.channel && generation === this.generation) {
       try {
         this.channel.send(JSON.stringify(response));
       } catch {
@@ -399,6 +537,8 @@ export class Cip45PeerConnect {
 
 export type ApplianceCip45Deps = {
   fetchFn?: typeof fetch;
+  peerOptions?: import('peerjs').PeerOptions;
+  onDisconnect?: () => void;
 };
 
 /**
@@ -414,13 +554,14 @@ export function createApplianceCip45PeerConnect(
   const fetchFn: typeof fetch =
     deps.fetchFn ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   const results = new Map<string, unknown>();
+  let active: ReturnType<typeof renderCip30ApprovalModal> | undefined;
   const headersFor = (origin: string): Record<string, string> => ({
     'Content-Type': 'application/json',
     'X-Daedalus-Request': '1',
     'X-CIP30-DApp-Origin': origin,
   });
 
-  return new Cip45PeerConnect(createWebRtcTransport(), {
+  const peer = new Cip45PeerConnect(createWebRtcTransport(deps.peerOptions), {
     onRequest: async (request) => {
       if (isSigningMethod(request.method)) {
         const key = String((request as Cip30ApprovalRequest).id ?? '');
@@ -459,7 +600,7 @@ export function createApplianceCip45PeerConnect(
           params: request.params,
         }),
       });
-      if (!createdRes.ok) return false;
+      if (!createdRes.ok) throw internalError('Could not create the approval request');
       const createdRaw = (await createdRes.json().catch(() => ({}))) as Record<
         string,
         unknown
@@ -469,13 +610,16 @@ export function createApplianceCip45PeerConnect(
       try {
         created = validateApprovalRequest({
           ...inner,
+          peerLabel: request.peerLabel,
           id: (inner.id as string) ?? (createdRaw.id as string) ?? '',
         });
       } catch {
-        return false;
+        throw internalError('Malformed approval request');
       }
       const handle = renderCip30ApprovalModal(created, { fetchFn });
+      active = handle;
       const resolution = await handle.done;
+      if (active === handle) active = undefined;
       if (resolution.decision !== 'approved') return false;
       const detailRes = await fetchFn(
         `/api/cip30/requests/${encodeURIComponent(created.id)}`,
@@ -485,15 +629,77 @@ export function createApplianceCip45PeerConnect(
           credentials: 'same-origin',
         }
       );
+      // A failed detail fetch is a transport failure, never an approval:
+      // report it and let the RPC layer surface InternalError.
+      if (!detailRes.ok) throw internalError('Could not read the approval result');
       const detail = (await detailRes.json().catch(() => ({}))) as Record<
         string,
         unknown
       >;
-      results.set(
-        String(request.id),
-        detail.result ?? (detail.request as Record<string, unknown>)?.result
-      );
-      return true;
+      if (detail.status === 'approved') {
+        results.set(String(request.id), detail.result);
+        return true;
+      }
+      if (detail.status === 'rejected') return false;
+      const error = detail.error as ReturnType<Cip30Error['toPayload']> | undefined;
+      if (error?.kind && typeof error.code === 'number') {
+        throw new Cip30Error(error.kind, error.code, error.info);
+      }
+      throw internalError('The wallet did not complete the request');
+    },
+    onDisconnect: () => {
+      // Session-scoped results die with the session.
+      active?.dispose();
+      active = undefined;
+      results.clear();
+      deps.onDisconnect?.();
     },
   });
+  return peer;
+}
+
+/** Standalone pairing page. No signaling traffic occurs before Connect. */
+export function mountPeerConnectPage(): void {
+  const form = document.createElement('form');
+  const label = document.createElement('label');
+  label.textContent = 'PeerConnect pairing URI';
+  const input = document.createElement('input');
+  input.placeholder = 'web+cardano://connect/v1?identifier=…';
+  input.required = true;
+  input.size = 50;
+  label.appendChild(input);
+  const button = document.createElement('button');
+  button.textContent = 'Connect';
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  status.textContent = 'Only connect to a dApp you trust. Signaling uses 0.peerjs.com.';
+  const peer = createApplianceCip45PeerConnect({
+    onDisconnect: () => {
+      button.textContent = 'Connect';
+      status.textContent = 'Disconnected';
+      input.disabled = false;
+    },
+  });
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (peer.isConnected) {
+      peer.revoke();
+      return;
+    }
+    button.disabled = input.disabled = true;
+    status.textContent = 'Connecting…';
+    try {
+      const connected = await peer.connect(input.value);
+      status.textContent = 'Connected to ' + peer.peerLabelFor(connected);
+      button.textContent = 'Disconnect';
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : 'Connection failed';
+      input.disabled = false;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  form.append(label, button, status);
+  document.body.appendChild(form);
+  window.addEventListener('pagehide', () => peer.revoke(), { once: true });
 }

@@ -9,7 +9,9 @@
  * Flows:
  *  1. Auth & security gate (401 unauth, LoginGate DOM sign-in, CSRF 403)
  *  2. Multi-network dual-mode switcher (DOM pills, light tip, persist)
- *  3. Zero-key CIP-30 + CIP-45 bridge (modal approve/reject in DOM)
+ *  3. Zero-key CIP-30 + CIP-45 bridge (modal approve/reject in DOM),
+ *     CIP-95 extension negotiation + governance reads + DRep message
+ *     signing, and signTx fail-closed ProofGeneration vs partialSign
  *  4. Tailscale Option A (pre-boot drop-file shred + Connected panel)
  *  5. Tailscale Option B (disconnect, login URL, authkey via env only)
  *  6. Atomic OTA banner (signed manifest, Install -> staged)
@@ -28,7 +30,9 @@ import {
   rmSync,
 } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, createPublicKey, verify } from 'node:crypto';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,11 +59,11 @@ const HEADSCALE_URL = 'https://headscale.example.com';
 // Minimal well-formed unsigned tx (body {inputs,outputs,fee,ttl} + empty
 // witness set) that the appliance vault signer accepts.
 const CRAFTED_TX =
-  '82a40081825820' +
+  '84a40081825820' +
   '11'.repeat(32) +
   '000181a200581d' +
-  '00'.repeat(29) +
-  '011a000f4240021a00029920031a3b9ac9ffa0';
+  '61' + '00'.repeat(28) +
+  '011a000f4240021a00029920031a3b9ac9ffa0f5f6';
 const KALXAS_SLOT = 555000111;
 const KALXAS_BLOCK = 424242;
 const OTA_VERSION = '99.2.0';
@@ -95,6 +99,16 @@ function javaEnv() {
       env.JAVA_OPTS = [
         env.JAVA_OPTS || '',
         `-Dcardano.bean.libsodium.path=${sodium}`,
+      ]
+        .join(' ')
+        .trim();
+    }
+    const blstDir = '/nix/store/8yg797mdqdicds2h2wyw6pqr6gpf9vkk-blst-0.3.16/lib';
+    const blst = join(blstDir, 'libblst.dylib');
+    if (existsSync(blst)) {
+      env.JAVA_OPTS = [
+        env.JAVA_OPTS || '',
+        `-Dcardano.bean.libblst.path=${blst}`,
       ]
         .join(' ')
         .trim();
@@ -259,7 +273,7 @@ writeFileSync(
 );
 chmodSync(tailscaleWrapper, 0o755);
 
-// --- signed OTA manifest via the REAL daedalus-ota.py signer internals ---
+// Independent Ed25519 signer for the real Python OTA verifier.
 const otaStatusFile = join(tmp, 'ota-status.json');
 const otaStateFile = join(tmp, 'ota-state.json');
 const otaManifest = join(tmp, 'ota-manifest.json');
@@ -284,24 +298,9 @@ const manifestBytes = Buffer.from(
   ) + '\n'
 );
 writeFileSync(otaManifest, manifestBytes);
-const signHelper = join(tmp, 'sign_manifest.py');
-writeFileSync(
-  signHelper,
-  `import importlib.util, hashlib, sys
-spec = importlib.util.spec_from_file_location('daedalus_ota', sys.argv[1])
-m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-seed = bytes([7] * 32)
-h = hashlib.sha512(seed).digest()
-a = int.from_bytes(h[:32], 'little'); a &= (1 << 254) - 8; a |= 1 << 254
-pub = m._encodepoint(m._scalarmult(m._B, a))
-sig = m.ed25519_sign(pub, seed, open(sys.argv[2], 'rb').read())
-open(sys.argv[3], 'wb').write(sig)
-sys.stdout.write(pub.hex())
-`
-);
-const otaPubkey = execFileSync('python3', [signHelper, OTA_PY, otaManifest, otaSig], {
-  encoding: 'utf8',
-}).trim();
+const otaKeys = generateKeyPairSync('ed25519');
+writeFileSync(otaSig, sign(null, manifestBytes, otaKeys.privateKey));
+const otaPubkey = Buffer.from(otaKeys.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
 
 const otaWrapperLog = join(tmp, 'ota-wrapper.log');
 const otaWrapper = join(tmp, 'daedalus-ota');
@@ -313,7 +312,7 @@ mode=check
 for a in "$@"; do if [ "$a" = "--apply" ]; then mode=apply; fi; done
 args=(--manifest '${otaManifest}' --signature '${otaSig}' --pubkey ${otaPubkey} --current-version 11.3.0 --available-ram-mb 4096 --status-file '${otaStatusFile}' --state-file '${otaStateFile}')
 if [ "$mode" = "apply" ]; then
-  exec python3 '${OTA_PY}' "\${args[@]}" --stage-command '${otaStageStub} {path}' --no-reboot --apply --confirm
+  exec python3 '${OTA_PY}' "\${args[@]}" --stage-command '${otaStageStub} {path}' --previous-generation-file '${join(tmp, 'previous-generation')}' --no-reboot --apply --confirm
 fi
 exec python3 '${OTA_PY}' "\${args[@]}" --check
 `
@@ -396,14 +395,13 @@ const CHROME =
   ]) ||
   'google-chrome';
 const cdpPort = await freePort();
-const chromeProfile = join(tmp, 'chrome-profile');
+const chromeProfile = process.env.BEAN_CHROME_PROFILE || join(tmp, 'chrome-profile');
 mkdirSync(chromeProfile, { recursive: true });
 const chrome = spawn(
   CHROME,
   [
     '--headless=new',
     '--disable-gpu',
-    '--no-sandbox',
     `--remote-debugging-port=${cdpPort}`,
     `--user-data-dir=${chromeProfile}`,
     'about:blank',
@@ -485,25 +483,27 @@ async function evalJs(expression) {
 }
 
 const PILL_ID = 'bean-daedalus-network-switcher-trigger';
-async function waitForBoot(pillMustInclude, timeoutMs = 90000) {
+async function waitForBoot(pillMustInclude, timeoutMs = 90000, previousPage = null) {
   return waitFor(`boot pill "${pillMustInclude}"`, timeoutMs, async () => {
     const state = await evalJs(
       `({
+        page: performance.timeOrigin,
         auth: Boolean(window.__BEAN_ENV__?.authenticated),
         gate: Boolean(document.getElementById('bean-daedalus-login-gate')),
         pill: document.getElementById('${PILL_ID}')?.textContent || '',
         phase: window.daedalus?.stores?.backend?.loadingPhase || '',
       })`
     );
-    return state?.auth && !state.gate && state.pill.includes(pillMustInclude)
+    return state?.auth && state.page !== previousPage && !state.gate && state.pill.includes(pillMustInclude)
       ? state
       : null;
   });
 }
 
 async function reloadAndBoot(pillMustInclude) {
+  const previousPage = await evalJs('performance.timeOrigin');
   await cdp.send('Page.reload', { ignoreCache: false }).catch(() => undefined);
-  return waitForBoot(pillMustInclude);
+  return waitForBoot(pillMustInclude, 90000, previousPage);
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +577,9 @@ try {
   // -------------------------------------------------------------------------
   const f2 = flow('Flow 2 — Multi-Network Dual-Mode Switcher');
   async function switchViaUi(networkId, mode, pillMustInclude) {
+    // The old document updates its pill before reloading. Wait for the
+    // new document so subsequent clicks cannot land on the outgoing page.
+    const previousPage = await evalJs('performance.timeOrigin');
     await evalJs(
       `(() => {
         const trigger = document.getElementById('${PILL_ID}');
@@ -587,7 +590,7 @@ try {
         document.getElementById('bean-daedalus-network-switcher-switch-button')?.click();
       })()`
     );
-    return waitForBoot(pillMustInclude, 90000);
+    return waitForBoot(pillMustInclude, 90000, previousPage);
   }
   async function openPopoverAndTip() {
     await evalJs(
@@ -643,6 +646,10 @@ try {
       bootState.pill.includes('Preprod') && bootState.pill.includes('Full Node'),
       `selection persists across page reload: pill="${bootState.pill}"`
     );
+    const paused = await evalJs("fetch('/v2/wallets').then(r => r.status)");
+    f2.check(paused === 409 && bootState.pill.includes('Wallet paused'),
+      'a different service network pauses wallet operations and labels the switcher');
+    await switchViaUi('mainnet', 'full-node', 'Mainnet');
   } catch (err) {
     f2.check(false, `Flow 2 exception: ${err.message}`);
   }
@@ -754,62 +761,164 @@ try {
       `signTx Reject -> TxSignError UserDeclined (status ${rejectRes.status}, kind=${rejErr.kind} code=${rejErr.code})`
     );
 
-    // signTx -> approve (vault signing)
+    // signTx -> approve WITHOUT partialSign against an unknown input must fail
+    // closed with ProofGeneration: the crafted input is not in the wallet, so
+    // complete signing is unsatisfiable and no key may be guessed.
     await startRpc('signTx', { txHex: CRAFTED_TX });
     await waitModal();
     await clickModal('cip30-approve');
-    const signRes = await awaitRpcResult('signTx approve result');
-    const witness = signRes.body?.result;
+    const proofRes = await awaitRpcResult('signTx approve result');
+    const proofErr = proofRes.body?.error || {};
     f3.check(
-      signRes.status === 200 && typeof witness === 'string' && witness.startsWith('a1') && witness.length > 100,
-      `signTx Approve -> witness set hex (status ${signRes.status}, len ${typeof witness === 'string' ? witness.length : 0})`
+      proofRes.status === 502 && proofErr.kind === 'TxSignError' && proofErr.code === 1,
+      `signTx Approve w/o partialSign -> TxSignError ProofGeneration (status ${proofRes.status}, kind=${proofErr.kind} code=${proofErr.code})`
     );
 
-    // CIP-45 peer connect over the appliance factory
-    const cip45 = await evalJs(
-      `(async () => {
-        const api = window.__beanCip45;
-        if (!api) return { error: 'window.__beanCip45 missing' };
-        const pairing = api.parsePairingUri(
-          'web+cardano://connect?dAppIdentifier=${encodeURIComponent(DAPP_ORIGIN)}&tracker=wss%3A%2F%2Ftracker.example&peerId=e2e-peer'
-        );
-        const peer = api.createAppliancePeerConnect();
-        const sent = [];
-        peer.attachChannel(
-          { send: (d) => sent.push(d), onMessage: () => {}, close: () => {} },
-          pairing
-        );
-        const read = await peer.handleIncoming(JSON.stringify({ id: 11, method: 'getNetworkId', params: {} }));
-        window.__cip45Peer = peer;
-        window.__cip45Sent = sent;
-        return {
-          pairingRoundtrip: api.buildPairingUri(pairing).startsWith('web+cardano://connect?'),
-          read,
-        };
-      })()`
-    );
-    f3.check(!cip45?.error, `window.__beanCip45 exposed (${cip45?.error || 'ok'})`);
-    f3.check(cip45?.pairingRoundtrip === true, 'CIP-45 pairing URI parses and round-trips');
-    f3.check(cip45?.read?.result === 0, `CIP-45 getNetworkId frame -> result 0 (got ${JSON.stringify(cip45?.read)})`);
-    cip30Bodies.push(JSON.stringify(cip45?.read || {}));
-
-    await evalJs(
-      `(() => {
-        window.__cip45Sign = null;
-        window.__cip45Peer.handleIncoming(JSON.stringify({ id: 12, method: 'signTx', params: { txHex: ${JSON.stringify(CRAFTED_TX)} } }))
-          .then((r) => { window.__cip45Sign = r; });
-      })()`
-    );
+    // signTx -> approve WITH partialSign returns exactly what the wallet has
+    // (no input witnesses here: an empty witness set a10080).
+    await startRpc('signTx', { txHex: CRAFTED_TX, partialSign: true });
     await waitModal();
     await clickModal('cip30-approve');
-    const cip45Sign = await waitFor('CIP-45 signTx result', 30000, async () =>
-      evalJs(`window.__cip45Sign || null`)
-    );
-    cip30Bodies.push(JSON.stringify(cip45Sign || {}));
+    const partialRes = await awaitRpcResult('signTx partial result');
     f3.check(
-      typeof cip45Sign?.result === 'string' && cip45Sign.result.startsWith('a1'),
-      `CIP-45 signTx frame -> approved witness via modal (result=${String(cip45Sign?.result).slice(0, 20)}...)`
+      partialRes.status === 200 && partialRes.body?.result === 'a10080',
+      `signTx Approve partialSign -> empty witness set (status ${partialRes.status}, result=${JSON.stringify(partialRes.body?.result)})`
     );
+
+    // The optional reference implementation runs inside Chrome. Both ends
+    // use a local PeerServer and negotiate an actual WebRTC data channel.
+    if (process.env.BEAN_PEER_CONNECT_JS && process.env.BEAN_PEER_SERVER) {
+      const { PeerServer } = require(process.env.BEAN_PEER_SERVER);
+      const port = await freePort();
+      const signaling = await new Promise((resolve) =>
+        PeerServer({ host: '127.0.0.1', port }, resolve));
+      try {
+        await evalJs(readFileSync(process.env.BEAN_PEER_CONNECT_JS, 'utf8') + '\n;true');
+        await evalJs(`(() => {
+          const options = {host: '127.0.0.1', port: ${port}, secure: false, config: {iceServers: []}};
+          window.__dapp = new CardanoPeerConnect.DAppPeerConnect({
+            dAppInfo: {name: 'Bean integration', url: location.origin},
+            peerJsConfig: options, peerId: 'bean-e2e-peer'
+          });
+          window.__cip45Peer = window.__beanCip45.createAppliancePeerConnect({peerOptions: options});
+        })()`);
+        await waitFor('PeerServer registration', 15000, () => evalJs('window.__dapp.peer.open'));
+        const connected = await evalJs(`(async () => {
+          const peer = window.__cip45Peer;
+          await peer.connect('web+cardano://connect/v1?identifier=bean-e2e-peer');
+          window.__peerApi = await window.cardano.daedalusbeanp2p.enable();
+          window.__peerApi.getNetworkId().then(id => window.__peerNetwork = id);
+          return peer.isConnected;
+        })()`);
+        f3.check(connected, 'PeerConnect registers the wallet API on an open WebRTC channel');
+        await waitModal();
+        await clickModal('cip30-approve');
+        await waitFor('PeerConnect network', 15000, () => evalJs('window.__peerNetwork === 1'));
+        f3.check(true, 'PeerConnect getNetworkId resolves on the approved connection');
+        await evalJs(`window.__peerApi.signTx('${CRAFTED_TX}', true).then(ws => window.__peerWitness = ws); void 0`);
+        await waitModal();
+        await clickModal('cip30-approve');
+        const witness = await waitFor('PeerConnect witness', 15000, () => evalJs('window.__peerWitness'));
+        f3.check(witness === 'a10080', 'PeerConnect partial signing returns the exact empty witness set');
+        await evalJs('window.__cip45Peer.revoke(); window.__dapp.destroy(); void 0');
+      } finally {
+        signaling.close();
+      }
+    } else {
+      f3.check(false, 'Set BEAN_PEER_CONNECT_JS and BEAN_PEER_SERVER to run real PeerConnect');
+    }
+
+    // CIP-95: extension negotiation + governance reads + DRep message signing.
+    // The origin is already approved: re-enable negotiates extensions without
+    // a second modal and returns the granted set directly.
+    await startRpc('enable', { extensions: [{ cip: 95 }] });
+    const enable95 = await awaitRpcResult('enable+extensions result');
+    const granted = enable95.body?.result?.extensions || [];
+    f3.check(
+      enable95.status === 200 && granted.some((e) => e && e.cip === 95),
+      `enable with extensions -> CIP-95 granted (status ${enable95.status}, extensions=${JSON.stringify(granted)})`
+    );
+
+    await startRpc('getExtensions', {});
+    const extRes = await awaitRpcResult('getExtensions result');
+    f3.check(
+      extRes.status === 200 && Array.isArray(extRes.body?.result) && extRes.body.result.some((e) => e && e.cip === 95),
+      `getExtensions reports CIP-95 (status ${extRes.status}, result=${JSON.stringify(extRes.body?.result)})`
+    );
+
+    await startRpc('cip95.getPubDRepKey', {});
+    const drepRes = await awaitRpcResult('cip95.getPubDRepKey result');
+    const drepKey = drepRes.body?.result;
+    f3.check(
+      drepRes.status === 200 && typeof drepKey === 'string' && /^[0-9a-f]{64}$/.test(drepKey),
+      `cip95.getPubDRepKey -> 32-byte hex (status ${drepRes.status})`
+    );
+
+    const csl = require('@emurgo/cardano-serialization-lib-nodejs');
+    const drepHash = csl.PublicKey.from_hex(drepKey).hash().to_hex();
+    const votingTx = CRAFTED_TX.replace('84a4', '84a5').replace(/a0f5f6$/,
+      '13a18202581c' + drepHash + 'a1825820' + '33'.repeat(32) + '008201f6a0f5f6');
+    await startRpc('signTx', { txHex: votingTx, partialSign: true });
+    await waitModal();
+    const voteSummary = await evalJs(`document.querySelector('[data-testid="cip30-summary"]').textContent`);
+    f3.check(voteSummary.includes(drepHash) && voteSummary.includes('YES'), 'DRep yes vote appears in approval');
+    await clickModal('cip30-approve');
+    const voteResult = await awaitRpcResult('DRep voting witness');
+    const witness = csl.TransactionWitnessSet.from_bytes(Buffer.from(voteResult.body.result, 'hex')).vkeys();
+    f3.check(witness.len() === 1 && witness.get(0).vkey().public_key().to_hex() === drepKey,
+      'CSL decodes a single DRep witness for the vote');
+
+    for (const m of ['cip95.getRegisteredPubStakeKeys', 'cip95.getUnregisteredPubStakeKeys']) {
+      await startRpc(m, {});
+      const res = await awaitRpcResult(`${m} result`);
+      f3.check(
+        res.status === 200 && Array.isArray(res.body?.result),
+        `${m} -> stake-key array (status ${res.status}, result=${JSON.stringify(res.body?.result)?.slice(0, 80)})`
+      );
+      if (m === 'cip95.getUnregisteredPubStakeKeys') {
+        f3.check(
+          res.body.result.length === 1 && /^[0-9a-f]{64}$/.test(res.body.result[0]),
+          'fresh wallet stake key is unregistered (single 32-byte hex)'
+        );
+      }
+    }
+
+    await startRpc('getRewardAddresses', {});
+    const rewRes = await awaitRpcResult('getRewardAddresses result');
+    const stakeAddr = rewRes.body?.result?.[0];
+    f3.check(
+      rewRes.status === 200 && typeof stakeAddr === 'string' && stakeAddr.length > 10,
+      `getRewardAddresses -> stake address (status ${rewRes.status})`
+    );
+
+    await startRpc('cip95.signData', { addr: stakeAddr, payloadHex: 'aabbcc' });
+    await waitModal();
+    const summaryText = await evalJs(
+      `document.querySelector('[data-testid="cip30-summary"]')?.textContent || ''`
+    );
+    f3.check(
+      /staking key/i.test(summaryText),
+      `cip95.signData modal names the staking key (summary="${summaryText.slice(0, 80)}...")`
+    );
+    await clickModal('cip30-approve');
+    const dataSigRes = await awaitRpcResult('cip95.signData result');
+    const dataSig = dataSigRes.body?.result || {};
+    const cbor = require('cbor');
+    const [protectedBytes, , payload, signature] = cbor.decodeFirstSync(Buffer.from(dataSig.signature, 'hex'));
+    const key = cbor.decodeFirstSync(Buffer.from(dataSig.key, 'hex'));
+    const headers = cbor.decodeFirstSync(protectedBytes);
+    const publicKey = createPublicKey({
+      key: { kty: 'OKP', crv: 'Ed25519', x: key.get(-2).toString('base64url') }, format: 'jwk',
+    });
+    const signedBytes = cbor.encode(['Signature1', protectedBytes, Buffer.alloc(0), payload]);
+    f3.check(
+      dataSigRes.status === 200 && headers.get(1) === -8 && key.get(3) === -8
+        && headers.get('address').toString('hex') === stakeAddr
+        && payload.toString('hex') === 'aabbcc' && signature.length === 64
+        && verify(null, signedBytes, publicKey, signature),
+      'cip95.signData returns a COSE signature verified with Node Ed25519'
+    );
+    cip30Bodies.push(JSON.stringify(dataSigRes.body || {}));
 
     const everything = cip30Bodies.join('\n');
     f3.check(!everything.includes(WALLET_PASSPHRASE), 'ZERO passphrases in any CIP-30 response');
@@ -862,7 +971,7 @@ try {
       `status.json connected+certReady (fqdn=${statusJson.fqdn})`
     );
 
-    await reloadAndBoot('Preprod');
+    await reloadAndBoot('Mainnet');
     await openTailscalePanel();
     const connectedText = await waitPanel('Tailscale Connected');
     f4.check(connectedText.includes('daedalus-bean.example.ts.net'), 'panel shows FQDN');
@@ -979,7 +1088,7 @@ try {
       `real daedalus-ota.py --check writes verified status (exit ${checkRun.status}, version=${stagedStatus.version})`
     );
 
-    await reloadAndBoot('Preprod');
+    await reloadAndBoot('Mainnet');
     const bannerText = await waitFor('OTA banner', 30000, async () =>
       evalJs(
         `document.getElementById('bean-daedalus-appliance-update-banner')?.textContent || null`
@@ -1009,6 +1118,15 @@ try {
       return state?.status?.startsWith('staged') ? state : null;
     });
     f6.check(staged.version === OTA_VERSION, `apply staged new generation (state version=${staged.version} status=${staged.status})`);
+    // Rollback bookkeeping (P0-2/P0-3): this host has no /run/current-system,
+    // so no previous generation can be recorded and the post-boot healthcheck
+    // must stay up unhealthy instead of rebooting blindly. The persistence
+    // path itself is covered by test_appliance_scripts.py with a stubbed
+    // current system.
+    f6.check(
+      staged.previousGeneration == null && !existsSync(join(tmp, 'previous-generation')),
+      'no rollback target recorded without a booted generation (fail-closed, no blind reboot)'
+    );
     f6.check(existsSync(otaStageLog), 'stage command stub executed by real daedalus-ota.py --apply');
     const wrapperArgv = existsSync(otaWrapperLog) ? readFileSync(otaWrapperLog, 'utf8') : '';
     f6.check(wrapperArgv.includes('--apply') && wrapperArgv.includes('--confirm'), 'backend invoked OTA helper with --apply --confirm');

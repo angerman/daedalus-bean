@@ -58,6 +58,7 @@
         images = let
           boardConfigs = import ./nix/appliance/images/default.nix {
             nixpkgs = inputs.nixpkgs;
+            extraModules = [ ./nix/appliance/images/off-box.nix ];
           };
         in
           lib.mapAttrs (_: cfg: cfg.config.system.build.sdImage) boardConfigs;

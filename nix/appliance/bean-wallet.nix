@@ -23,7 +23,7 @@
 {
   lib,
   stdenvNoCC,
-  jdk_headless,
+  temurin-bin-25,
   makeWrapper,
   libsodiumVrf ? null,
   secp256k1 ? null,
@@ -39,11 +39,11 @@ let
   # Java 25 wrapper: same JVM posture as the NixOS module, minus its
   # memory caps. Native-access grant is required by the FFM sodium leaf.
   wrapperCmd =
-    "makeWrapper ${jdk_headless}/bin/java $out/bin/bean-wallet"
+    "makeWrapper ${temurin-bin-25}/bin/java $out/bin/bean-wallet"
     + " --add-flags \"-XX:+UseCompactObjectHeaders -XX:+UseSerialGC --enable-native-access=ALL-UNNAMED -jar $out/share/bean-wallet/bean-wallet.jar\"";
   wrapperNativeCmd =
     lib.optionalString (nativeLibs != [ ])
-      " --add-flags \"-Djava.library.path=${nativeLibPath}\" --set LD_LIBRARY_PATH ${nativeLibPath} --set DYLD_FALLBACK_LIBRARY_PATH ${nativeLibPath}";
+      " --set LD_LIBRARY_PATH ${nativeLibPath} --set DYLD_FALLBACK_LIBRARY_PATH ${nativeLibPath}";
 in
 
 stdenvNoCC.mkDerivation {
@@ -53,7 +53,7 @@ stdenvNoCC.mkDerivation {
   # No `src`: the pre-built installDist is referenced as ${distDir} directly.
   dontUnpack = true;
 
-  nativeBuildInputs = [ jdk_headless makeWrapper ];
+  nativeBuildInputs = [ temurin-bin-25 makeWrapper ];
 
   installPhase = ''
     runHook preInstall

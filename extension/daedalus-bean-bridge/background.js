@@ -18,27 +18,52 @@
     'getNetworkId', 'getBalance', 'getUtxos', 'getCollateral',
     'getUsedAddresses', 'getUnusedAddresses', 'getChangeAddress', 'getRewardAddresses'
   ];
-  var SIGNING_METHODS = ['signTx', 'signData', 'submitTx'];
-  var ALL_METHODS = ['enable', 'isEnabled'].concat(READ_METHODS, SIGNING_METHODS);
+  var SIGNING_METHODS = ['signTx', 'signData', 'submitTx', 'cip95.signData'];
+  var CIP95_READ_METHODS = [
+    'getExtensions',
+    'cip95.getPubDRepKey', 'cip95.getRegisteredPubStakeKeys', 'cip95.getUnregisteredPubStakeKeys',
+    /* CIP-95 text names getRegisteredPubStakeKeys without the namespace. */
+    'getRegisteredPubStakeKeys'
+  ];
+  var ALL_METHODS = ['enable', 'isEnabled'].concat(READ_METHODS, CIP95_READ_METHODS, SIGNING_METHODS);
+
+  /* Extensions this bridge can carry end to end (appliance + web-shim + backend). */
+  var SUPPORTED_EXTENSIONS = [{ cip: 95 }];
+  var STORAGE_ENABLED_EXTENSIONS = 'daedalusBean.enabledExtensions';
 
   var APPROVAL_TIMEOUT_MS =
     typeof globalThis !== 'undefined' && globalThis.__DB_TIMEOUT_MS__ ? globalThis.__DB_TIMEOUT_MS__ : 180000;
   var APPROVAL_POLL_MS =
     typeof globalThis !== 'undefined' && globalThis.__DB_POLL_MS__ ? globalThis.__DB_POLL_MS__ : 2000;
 
+  /* CIP-30 error codes (https://cips.cardano.org/cip/CIP-0030):
+   * APIError: -1 InvalidRequest, -2 InternalError, -3 Refused, -4 AccountChange.
+   * DataSignError: 1 ProofGeneration, 2 AddressNotPK, 3 UserDeclined.
+   * TxSignError: 1 ProofGeneration, 2 UserDeclined.
+   * TxSendError: 1 Refused, 2 Failure. */
   function cip30Error(kind, code, info) {
     return { kind: kind, code: code, info: String(info || kind) };
   }
 
   function declinedError(method) {
     if (method === 'signTx') return cip30Error('TxSignError', 2, 'User declined signing');
-    if (method === 'signData') return cip30Error('DataSignError', 2, 'User declined signing');
-    if (method === 'submitTx') return cip30Error('TxSendError', 2, 'User declined submission');
+    if (method === 'signData' || method === 'cip95.signData') {
+      return cip30Error('DataSignError', 3, 'User declined signing');
+    }
+    if (method === 'submitTx') return cip30Error('TxSendError', 1, 'User declined submission');
     return cip30Error('APIError', -3, 'User declined');
   }
 
   function invalidRequest(info) {
-    return cip30Error('APIError', -4, info);
+    return cip30Error('APIError', -1, info);
+  }
+
+  function internalError(info) {
+    return cip30Error('APIError', -2, info);
+  }
+
+  function accountChanged(info) {
+    return cip30Error('APIError', -4, info || 'Account has changed; call enable() to reconnect');
   }
 
   function isLocalhost(hostname) {
@@ -134,31 +159,89 @@
     return getApprovedOrigins().then(function (list) { return list.indexOf(origin) !== -1; });
   }
 
-  function applianceFetch(path, options) {
-    var origin = options.applianceOrigin;
-    var headers = {
-      'X-Daedalus-Request': '1',
-      Accept: 'application/json'
-    };
+  function wireError(body, fallback) {
+    var error = body && (body.error || body);
+    if (error && Number.isInteger(error.maxSize) && error.maxSize > 0) {
+      return { maxSize: error.maxSize };
+    }
+    if (error && Number.isInteger(error.code)) {
+      return cip30Error(error.kind || 'APIError', error.code, error.info || error.message);
+    }
+    return internalError(fallback);
+  }
+
+  async function applianceFetch(path, options) {
+    var headers = { 'X-Daedalus-Request': '1', Accept: 'application/json' };
     if (options.dAppOrigin) headers['X-CIP30-DApp-Origin'] = options.dAppOrigin;
-    var init = {
-      method: options.method || 'GET',
-      headers: headers,
-      credentials: 'include'
-    };
+    var init = { method: options.method || 'GET', headers: headers, credentials: 'include' };
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(options.body);
     }
-    return fetch(origin + path, init).then(function (response) {
-      return response.json().catch(function () { return {}; }).then(function (body) {
-        if (!response.ok) {
-          var message = (body && (body.message || body.info)) || 'Appliance request failed (' + response.status + ')';
-          throw cip30Error('APIError', -1, message);
-        }
-        return body;
-      });
-    });
+    var response, body;
+    try {
+      response = await fetch(options.applianceOrigin + path, init);
+      body = await response.json();
+    } catch (err) {
+      throw internalError('Appliance did not return a readable response');
+    }
+    if (!response.ok) throw wireError(body, 'Appliance request failed (' + response.status + ')');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw internalError('Malformed appliance response');
+    }
+    return body;
+  }
+
+  function isHex(value) {
+    return typeof value === 'string' && value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value);
+  }
+
+  function isHash(value) {
+    return isHex(value) && value.length === 64;
+  }
+
+  // Check the public wire type here. Transaction and signature processing
+  // belong to the appliance and never run in this relay.
+  function checkedResult(method, value) {
+    var valid = false;
+    switch (method) {
+      case 'enable':
+        valid = value && value.enabled === true && Array.isArray(value.extensions) &&
+          value.extensions.every(function (ext) { return ext && Number.isInteger(ext.cip); });
+        break;
+      case 'getNetworkId':
+        valid = Number.isSafeInteger(value) && value >= 0;
+        break;
+      case 'getUtxos':
+      case 'getCollateral':
+        valid = value === null || (Array.isArray(value) && value.every(isHex));
+        break;
+      case 'getUsedAddresses':
+      case 'getUnusedAddresses':
+      case 'getRewardAddresses':
+        valid = Array.isArray(value) && value.every(isHex);
+        break;
+      case 'getChangeAddress':
+      case 'getBalance':
+      case 'signTx':
+        valid = isHex(value);
+        break;
+      case 'cip95.getPubDRepKey':
+      case 'submitTx':
+        valid = isHash(value);
+        break;
+      case 'cip95.getRegisteredPubStakeKeys':
+      case 'cip95.getUnregisteredPubStakeKeys':
+      case 'getRegisteredPubStakeKeys':
+        valid = Array.isArray(value) && value.every(isHash);
+        break;
+      case 'signData':
+      case 'cip95.signData':
+        valid = value && isHex(value.signature) && isHex(value.key);
+        break;
+    }
+    if (!valid) throw internalError('Malformed appliance result for ' + method);
+    return value;
   }
 
   function openApprovalWindow(url) {
@@ -173,56 +256,69 @@
     });
   }
 
-  function waitForApproval(applianceOrigin, requestId, dAppOrigin) {
-    return new Promise(function (resolve, reject) {
-      var deadline = Date.now() + APPROVAL_TIMEOUT_MS;
-      function poll() {
-        applianceFetch('/api/cip30/requests/' + encodeURIComponent(requestId), {
-          applianceOrigin: applianceOrigin,
-          dAppOrigin: dAppOrigin
-        }).then(function (body) {
-          var status = body && body.status;
-          if (status === 'approved') { resolve(body); return; }
-          if (status === 'rejected' || status === 'expired' || status === 'declined') {
-            reject(declinedError('enable'));
-            return;
-          }
-          if (Date.now() >= deadline) { reject(declinedError('enable')); return; }
-          setTimeout(poll, APPROVAL_POLL_MS);
-        }, function (err) {
-          if (Date.now() >= deadline) { reject(err); return; }
-          setTimeout(poll, APPROVAL_POLL_MS);
-        });
+  /* Negotiate CIP-30 extensions: the enabled set is the requested
+   * subset of SUPPORTED_EXTENSIONS (unknown cips are dropped, never failed). */
+  function negotiateExtensions(requested) {
+    var list = Array.isArray(requested) ? requested : [];
+    var out = [];
+    list.forEach(function (entry) {
+      var cip = entry && typeof entry.cip === 'number' ? entry.cip : NaN;
+      if (SUPPORTED_EXTENSIONS.some(function (s) { return s.cip === cip; }) &&
+          !out.some(function (s) { return s.cip === cip; })) {
+        out.push({ cip: cip });
       }
-      poll();
+    });
+    return out;
+  }
+
+  function getEnabledExtensions(origin) {
+    return storageGet([STORAGE_ENABLED_EXTENSIONS]).then(function (items) {
+      var map = items[STORAGE_ENABLED_EXTENSIONS];
+      if (!map || typeof map !== 'object') return [];
+      var list = map[origin];
+      return Array.isArray(list) ? list.filter(function (e) { return e && typeof e.cip === 'number'; }) : [];
     });
   }
 
-  /* Create an approval request on the appliance, open its approval page,
-   * and wait for the human decision (180s timeout by default). */
-  function requestApproval(method, params, dAppOrigin, applianceOrigin) {
-    return applianceFetch('/api/cip30/requests', {
+  function setEnabledExtensions(origin, extensions) {
+    return storageGet([STORAGE_ENABLED_EXTENSIONS]).then(function (items) {
+      var map = items[STORAGE_ENABLED_EXTENSIONS];
+      if (!map || typeof map !== 'object' || Array.isArray(map)) map = {};
+      var values = {};
+      map[origin] = extensions;
+      values[STORAGE_ENABLED_EXTENSIONS] = map;
+      return storageSet(values).then(function () { return extensions; });
+    });
+  }
+
+  async function requestApproval(method, params, dAppOrigin, applianceOrigin) {
+    var created = await applianceFetch('/api/cip30/requests', {
       method: 'POST',
       applianceOrigin: applianceOrigin,
       dAppOrigin: dAppOrigin,
-      body: { method: method, dAppOrigin: dAppOrigin, params: params || {} }
-    }).then(function (body) {
-      var requestId = body && (body.id || body.requestId);
-      if (!requestId) throw cip30Error('APIError', -1, 'Appliance did not return an approval request id');
-      var approveUrl = applianceOrigin + '/cip30/approve?req=' + encodeURIComponent(requestId);
-      return openApprovalWindow(approveUrl).then(function () {
-        return waitForApproval(applianceOrigin, requestId, dAppOrigin);
-      });
-    }).catch(function (err) {
-      if (err && err.kind) throw err;
-      throw declinedError(method);
-    }).then(function (resolution) {
-      return resolution && resolution.result !== undefined ? resolution.result : resolution;
-    }, function (err) {
-      /* Map a bare decline from waitForApproval onto the calling method. */
-      if (err && err.code === -3 && method !== 'enable') throw declinedError(method);
-      throw err;
+      body: { method: method, dAppOrigin: dAppOrigin, params: params }
     });
+    var id = created.id || created.requestId;
+    if (typeof id !== 'string' || !id) throw internalError('Missing approval request id');
+    await openApprovalWindow(applianceOrigin + '/cip30/approve?req=' + encodeURIComponent(id));
+    var deadline = Date.now() + APPROVAL_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      var body = await applianceFetch('/api/cip30/requests/' + encodeURIComponent(id), {
+        applianceOrigin: applianceOrigin,
+        dAppOrigin: dAppOrigin
+      });
+      switch (body.status) {
+        case 'approved': return checkedResult(method, body.result);
+        case 'declined':
+        case 'rejected': throw declinedError(method);
+        case 'failed': throw wireError(body, 'Appliance could not complete the request');
+        case 'expired': throw internalError('Approval expired');
+        case 'pending': break;
+        default: throw internalError('Invalid approval status');
+      }
+      await new Promise(function (resolve) { setTimeout(resolve, APPROVAL_POLL_MS); });
+    }
+    throw internalError('Approval timed out');
   }
 
   function handleCip30Request(message, sender) {
@@ -245,32 +341,58 @@
       return Promise.reject(invalidRequest('Unknown CIP-30 method: ' + method));
     }
 
-    return getApplianceOrigin().then(function (applianceOrigin) {
-      if (method === 'isEnabled') {
-        return isApproved(dAppOrigin).then(function (ok) { return { enabled: ok }; });
-      }
-      if (method === 'enable') {
-        return isApproved(dAppOrigin).then(function (ok) {
-          if (ok) return { enabled: true };
-          return requestApproval('enable', params, dAppOrigin, applianceOrigin).then(function () {
-            return approveOrigin(dAppOrigin);
-          }).then(function () { return { enabled: true }; });
+    return getApplianceOrigin().then(async function (applianceOrigin) {
+      async function rpc(name, args) {
+        var body = await applianceFetch('/api/cip30/' + name, {
+          method: 'POST',
+          applianceOrigin: applianceOrigin,
+          dAppOrigin: dAppOrigin,
+          body: args
         });
+        return checkedResult(name, body.result);
       }
-      return isApproved(dAppOrigin).then(function (ok) {
-        if (!ok) throw declinedError(method);
-        if (READ_METHODS.indexOf(method) !== -1) {
-          return applianceFetch('/api/cip30/' + method, {
-            method: 'POST',
-            applianceOrigin: applianceOrigin,
-            dAppOrigin: dAppOrigin,
-            body: params
-          }).then(function (body) {
-            return body && body.result !== undefined ? body.result : body;
-          });
-        }
+
+      var approved = await isApproved(dAppOrigin);
+      if (method === 'isEnabled') return { enabled: approved };
+      if (!approved && method !== 'enable') throw cip30Error('APIError', -3, 'Not connected');
+      var enabled = await getEnabledExtensions(dAppOrigin);
+      if (method === 'enable') {
+        var requested = negotiateExtensions(params.extensions);
+        var upgrade = requested.some(function (ext) {
+          return !enabled.some(function (e) { return e.cip === ext.cip; });
+        });
+        // Refresh a remembered grant on the appliance, too. Its negotiated
+        // extension state may have gone away when the service restarted.
+        var grant = approved && !upgrade
+          ? await rpc('enable', { extensions: requested })
+          : await requestApproval('enable', { extensions: requested }, dAppOrigin, applianceOrigin);
+        enabled = requested.filter(function (ext) {
+          return grant.extensions.some(function (e) { return e.cip === ext.cip; });
+        });
+      } else if ((method.indexOf('cip95.') === 0 || method === 'getRegisteredPubStakeKeys') &&
+                 !enabled.some(function (e) { return e.cip === 95; })) {
+        throw cip30Error('APIError', -3, 'CIP-95 extension is not enabled for this origin');
+      }
+
+      // Each enabled API instance keeps its own snapshot of public account
+      // identifiers in memory. It survives worker restarts without storing
+      // wallet addresses in extension storage. Address order is immaterial.
+      var network = await rpc('getNetworkId', {});
+      var rewards = await rpc('getRewardAddresses', {});
+      var context = JSON.stringify([network, rewards.slice().sort()]);
+      if (method === 'enable') {
+        await setEnabledExtensions(dAppOrigin, enabled);
+        await approveOrigin(dAppOrigin);
+        return { enabled: true, extensions: enabled, accountContext: context };
+      }
+      if (message.accountContext !== context) throw accountChanged();
+      if (method === 'getExtensions') return enabled;
+      if (method === 'getNetworkId') return network;
+      if (method === 'getRewardAddresses') return rewards;
+      if (SIGNING_METHODS.indexOf(method) !== -1) {
         return requestApproval(method, params, dAppOrigin, applianceOrigin);
-      });
+      }
+      return rpc(method, params);
     });
   }
 
@@ -292,11 +414,18 @@
       var values = {};
       values[STORAGE_APPLIANCE_ORIGIN] = origin;
       values[STORAGE_ALLOW_LOCALHOST] = Boolean(message.allowLocalhostDev);
-      return storageSet(values).then(function () { return { applianceOrigin: origin }; });
+      return storageGet([STORAGE_APPLIANCE_ORIGIN]).then(function (stored) {
+        if (stored[STORAGE_APPLIANCE_ORIGIN] !== origin) {
+          values[STORAGE_APPROVED_ORIGINS] = [];
+          values[STORAGE_ENABLED_EXTENSIONS] = {};
+        }
+        return storageSet(values).then(function () { return { applianceOrigin: origin }; });
+      });
     }
     if (message.type === 'TEST_CONNECTION') {
       return getApplianceOrigin().then(function (applianceOrigin) {
         return applianceFetch('/api/cip30/ping', { applianceOrigin: applianceOrigin }).then(function (body) {
+          if (body.ok !== true || body.apiVersion !== '1') throw internalError('Unexpected appliance response');
           return { ok: true, applianceOrigin: applianceOrigin, body: body };
         });
       });
@@ -306,14 +435,17 @@
     }
     if (message.type === 'REVOKE_ORIGIN') {
       var target = validateDAppOrigin(message.origin);
-      return revokeOrigin(target).then(function () { return { revoked: target }; });
+      return revokeOrigin(target).then(function () {
+        return setEnabledExtensions(target, []);
+      }).then(function () { return { revoked: target }; });
     }
     return Promise.reject(invalidRequest('Unknown message type'));
   }
 
   function toWireError(err) {
+    if (err && Number.isInteger(err.maxSize)) return { maxSize: err.maxSize };
     if (err && err.kind && typeof err.code === 'number') return err;
-    return cip30Error('APIError', -1, (err && err.message) || String(err));
+    return internalError((err && err.message) || String(err));
   }
 
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
@@ -334,12 +466,18 @@
 
   var api = {
     READ_METHODS: READ_METHODS,
+    CIP95_READ_METHODS: CIP95_READ_METHODS,
     SIGNING_METHODS: SIGNING_METHODS,
     ALL_METHODS: ALL_METHODS,
-    STORAGE_KEYS: [STORAGE_APPLIANCE_ORIGIN, STORAGE_ALLOW_LOCALHOST, STORAGE_APPROVED_ORIGINS],
+    SUPPORTED_EXTENSIONS: SUPPORTED_EXTENSIONS,
+    STORAGE_KEYS: [STORAGE_APPLIANCE_ORIGIN, STORAGE_ALLOW_LOCALHOST, STORAGE_APPROVED_ORIGINS, STORAGE_ENABLED_EXTENSIONS],
     validateApplianceOrigin: validateApplianceOrigin,
     validateDAppOrigin: validateDAppOrigin,
     declinedError: declinedError,
+    invalidRequest: invalidRequest,
+    internalError: internalError,
+    accountChanged: accountChanged,
+    negotiateExtensions: negotiateExtensions,
     handleCip30Request: handleCip30Request,
     handlePopupMessage: handlePopupMessage
   };

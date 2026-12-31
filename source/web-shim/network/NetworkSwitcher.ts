@@ -10,7 +10,7 @@
  *
  * Switching POSTs `/api/bridge/network` with the `X-Daedalus-Request: 1`
  * CSRF guard. On 200 the environment is updated and the page reloads
- * (or a callback runs). In static dev preview — bridge offline or 404 —
+ * (or a callback runs). In explicitly requested static preview
  * the selection is applied locally without a reload. DOM-only styling
  * via `style.cssText`, `addEventListener` everywhere: strict-CSP safe.
  */
@@ -51,6 +51,7 @@ export interface SwitcherOptions {
   reloadOnSwitch?: boolean;
   fetchFn?: typeof fetch;
   initial?: NetworkSelection;
+  staticPreview?: boolean;
 }
 
 let current: NetworkSelection | null = null;
@@ -117,7 +118,7 @@ function applySelection(selection: NetworkSelection): void {
 
 /**
  * POST the switch to the bridge. 200 -> apply + reload/callback.
- * Offline or 404 (static dev preview) -> apply locally, no reload.
+ * Offline or 404 -> fail unless the caller explicitly requested static preview.
  * Other failures -> throw, leaving the current selection untouched.
  */
 export async function switchNetwork(
@@ -152,6 +153,9 @@ export async function switchNetwork(
     preview = true; // offline / static dev preview
   }
   if (bridgeError) throw bridgeError;
+  if (preview && !options.staticPreview) {
+    throw new Error('The appliance did not confirm the network switch.');
+  }
   applySelection(next);
   refreshPills();
   if (options.onSwitch) {
@@ -167,13 +171,16 @@ function refreshPills(): void {
   if (!trigger) return;
   const sel = getCurrentSelection();
   const info = getNetwork(sel.network);
-  trigger.textContent = `${info.label} · ${modeLabel(sel.mode)}`;
+  const boot = (window as Window & { __BEAN_ENV__?: { effectiveNetwork?: string } })
+    .__BEAN_ENV__?.effectiveNetwork;
+  const warning = boot && boot !== sel.network ? ` · Wallet paused (service on ${boot})` : '';
+  trigger.textContent = `${info.label} · ${modeLabel(sel.mode)}${warning}`;
   trigger.title = formatPqStatusDescriptor(sel.network)
     ? `${info.label} (magic ${info.magic}) — ${formatPqStatusDescriptor(sel.network)}`
     : `${info.label} (magic ${info.magic}) · ${modeDescription(sel.mode)}`;
   trigger.setAttribute(
     'aria-label',
-    `Network switcher: ${info.label}, ${modeLabel(sel.mode)}`
+    `Network switcher: ${info.label}, ${modeLabel(sel.mode)}${warning}`
   );
   const badge = document.getElementById(`${SWITCHER_ID}-pq-badge`);
   if (badge) badge.style.display = isPostQuantum(sel.network) ? '' : 'none';

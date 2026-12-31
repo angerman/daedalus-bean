@@ -109,6 +109,9 @@ in
       after = [ "local-fs.target" "network.target" ];
       before = [ "sshd-dropkey.service" ];
       wantedBy = [ "multi-user.target" ];
+      # The drop file lives on the firmware (boot) partition: never run
+      # against an unmounted /boot/firmware (P1-2).
+      unitConfig.RequiresMountsFor = "/boot/firmware";
       unitConfig.ConditionPathExists = cfg.pubkeyFile;
       serviceConfig = {
         Type = "oneshot";
@@ -118,8 +121,9 @@ in
         # start the hardened sshd. On rejection the oneshot fails and
         # sshd-dropkey (ConditionPathExists on authorized_keys) never runs.
         ExecStartPost = [
-          "+${pkgs.nftables}/bin/nft add rule inet nixos-fw input tcp dport 22 ct state new accept"
-          "+${pkgs.systemd}/bin/systemctl start sshd-dropkey.service"
+          "+${pkgs.nftables}/bin/nft add rule inet nixos-fw input-allow tcp dport 22 ct state new accept"
+          # sshd is ordered after this oneshot. Waiting here would deadlock.
+          "+${pkgs.systemd}/bin/systemctl --no-block start sshd-dropkey.service"
         ];
         RuntimeDirectory = "daedalus-ssh";
         RuntimeDirectoryMode = "0700";

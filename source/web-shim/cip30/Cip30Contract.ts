@@ -7,14 +7,30 @@
  * (Cip45PeerConnect). Pure validators + formatting only — no DOM, no
  * fetch — so every surface enforces identical rules.
  *
- * Error shapes follow CIP-30 exactly:
- *  - APIError:    -1 InternalError, -2 ProofGeneration, -3 UserDeclined, -4 InvalidRequest
- *  - DataSignError: 1 ProofGeneration, 2 UserDeclined
- *  - TxSignError:   1 ProofGeneration, 2 UserDeclined
- *  - TxSendError:   1 ProofGeneration, 2 UserDeclined
+ * Error shapes follow CIP-30 exactly (https://cips.cardano.org/cip/CIP-0030):
+ *  - APIError:    -1 InvalidRequest, -2 InternalError, -3 Refused, -4 AccountChange
+ *  - DataSignError: 1 ProofGeneration, 2 AddressNotPK, 3 UserDeclined
+ *  - TxSignError:   1 ProofGeneration, 2 UserDeclined, 3 DeprecatedCertificate (CIP-95)
+ *  - TxSendError:   1 Refused, 2 Failure
+ *
+ * CIP-30 wallet API version (`apiVersion`) is "1" — independent of this
+ * repo's package version. Extensions ride `enable({ extensions })` /
+ * `api.getExtensions()`; CIP-95 (cip 95) additionally namespaces its
+ * governance endpoints under `api.cip95`.
  */
 
-export const CIP30_API_VERSION = '0.1.0';
+export const CIP30_API_VERSION = '1';
+
+/** CIP numbers this shim can carry end to end (appliance + backend + extension). */
+export const CIP30_SUPPORTED_EXTENSIONS = [{ cip: 95 }] as const;
+
+export type Cip30Extension = {
+  cip: number;
+};
+
+export type Cip30EnableOptions = {
+  extensions?: Cip30Extension[];
+};
 
 export const CIP30_READ_METHODS = [
   'getNetworkId',
@@ -25,6 +41,14 @@ export const CIP30_READ_METHODS = [
   'getUnusedAddresses',
   'getChangeAddress',
   'getRewardAddresses',
+  'getExtensions',
+  'getRegisteredPubStakeKeys',
+] as const;
+
+export const CIP95_READ_METHODS = [
+  'cip95.getPubDRepKey',
+  'cip95.getRegisteredPubStakeKeys',
+  'cip95.getUnregisteredPubStakeKeys',
 ] as const;
 
 export const CIP30_SIGNING_METHODS = [
@@ -32,38 +56,48 @@ export const CIP30_SIGNING_METHODS = [
   'signTx',
   'signData',
   'submitTx',
+  'cip95.signData',
 ] as const;
 
 export const CIP30_METHODS = [
   ...CIP30_READ_METHODS,
+  ...CIP95_READ_METHODS,
   ...CIP30_SIGNING_METHODS,
 ] as const;
 
 export type Cip30ReadMethod = (typeof CIP30_READ_METHODS)[number];
+export type Cip95ReadMethod = (typeof CIP95_READ_METHODS)[number];
 export type Cip30SigningMethod = (typeof CIP30_SIGNING_METHODS)[number];
 export type Cip30Method = (typeof CIP30_METHODS)[number];
 
 export const API_ERROR_CODES = {
-  InternalError: -1,
-  ProofGeneration: -2,
-  UserDeclined: -3,
-  InvalidRequest: -4,
+  InvalidRequest: -1,
+  InternalError: -2,
+  Refused: -3,
+  AccountChange: -4,
 } as const;
 
 export const DATA_SIGN_ERROR_CODES = {
   ProofGeneration: 1,
-  UserDeclined: 2,
+  AddressNotPK: 2,
+  UserDeclined: 3,
 } as const;
 
 export const TX_SIGN_ERROR_CODES = {
   ProofGeneration: 1,
   UserDeclined: 2,
+  DeprecatedCertificate: 3,
 } as const;
 
 export const TX_SEND_ERROR_CODES = {
-  ProofGeneration: 1,
-  UserDeclined: 2,
+  Refused: 1,
+  Failure: 2,
 } as const;
+
+/** CIP-30 pagination error: `{ maxSize: number }` (not a Cip30Error). */
+export type Cip30PaginateError = {
+  maxSize: number;
+};
 
 export type Cip30ErrorKind =
   | 'APIError'
@@ -107,7 +141,7 @@ export function declinedError(method: string): Cip30Error {
       'User declined signing'
     );
   }
-  if (method === 'signData') {
+  if (method === 'signData' || method === 'cip95.signData') {
     return new Cip30Error(
       'DataSignError',
       DATA_SIGN_ERROR_CODES.UserDeclined,
@@ -117,19 +151,71 @@ export function declinedError(method: string): Cip30Error {
   if (method === 'submitTx') {
     return new Cip30Error(
       'TxSendError',
-      TX_SEND_ERROR_CODES.UserDeclined,
+      TX_SEND_ERROR_CODES.Refused,
       'User declined submission'
     );
   }
-  return new Cip30Error(
-    'APIError',
-    API_ERROR_CODES.UserDeclined,
-    'User declined'
-  );
+  return new Cip30Error('APIError', API_ERROR_CODES.Refused, 'User declined');
 }
 
 export function invalidRequest(info: string): Cip30Error {
   return new Cip30Error('APIError', API_ERROR_CODES.InvalidRequest, info);
+}
+
+export function internalError(info: string): Cip30Error {
+  return new Cip30Error('APIError', API_ERROR_CODES.InternalError, info);
+}
+
+export function accountChanged(
+  info = 'Account has changed; call enable() to reconnect'
+): Cip30Error {
+  return new Cip30Error('APIError', API_ERROR_CODES.AccountChange, info);
+}
+
+/**
+ * CIP-30 extension negotiation: the enabled set is the requested subset
+ * of the supported extensions. Unknown CIP numbers are dropped, never
+ * failed — per the CIP-30 handshake, dApps cope with the returned set.
+ */
+export function negotiateExtensions(
+  requested: unknown,
+  supported: readonly Cip30Extension[] = CIP30_SUPPORTED_EXTENSIONS as unknown as Cip30Extension[]
+): Cip30Extension[] {
+  const list = Array.isArray(requested) ? requested : [];
+  const out: Cip30Extension[] = [];
+  for (const entry of list) {
+    const cip =
+      typeof entry === 'object' && entry !== null
+        ? (entry as Record<string, unknown>).cip
+        : NaN;
+    if (
+      typeof cip === 'number' &&
+      (supported as readonly Cip30Extension[]).some((s) => s.cip === cip) &&
+      !out.some((s) => s.cip === cip)
+    ) {
+      out.push({ cip });
+    }
+  }
+  return out;
+}
+
+export function hasCip95(extensions: readonly Cip30Extension[] | undefined): boolean {
+  return (extensions || []).some((e) => e && e.cip === 95);
+}
+
+/** Extract `{ extensions }` from an `enable()` options argument. */
+export function parseEnableOptions(options: unknown): Cip30EnableOptions {
+  if (typeof options !== 'object' || options === null) return {};
+  const extensions = (options as Record<string, unknown>).extensions;
+  if (!Array.isArray(extensions)) return {};
+  return {
+    extensions: extensions.filter(
+      (e): e is Cip30Extension =>
+        typeof e === 'object' &&
+        e !== null &&
+        typeof (e as Record<string, unknown>).cip === 'number'
+    ),
+  };
 }
 
 export function isCip30Method(value: unknown): value is Cip30Method {
@@ -274,11 +360,13 @@ export function networkBadge(network: unknown): NetworkBadge {
         tone: 'warning',
       };
     default:
+      /* Unknown networks are explicit — never a silent TESTNET. CIP-30
+       * still maps every non-mainnet id to the 0 (testnet family) id. */
       return {
-        label: 'TESTNET',
+        label: 'UNKNOWN',
         networkId: 0,
-        warning: false,
-        tone: 'neutral',
+        warning: true,
+        tone: 'warning',
       };
   }
 }
@@ -345,7 +433,9 @@ export type Cip30SubmitTxParams = {
   summary?: Cip30TxSummary;
 };
 
-export type Cip30EnableParams = Record<string, never>;
+export type Cip30EnableParams = {
+  extensions?: Cip30Extension[];
+};
 
 export type Cip30RequestParams =
   | Cip30SignTxParams
@@ -358,8 +448,15 @@ export type Cip30ApprovalRequest = {
   id: string;
   method: Cip30SigningMethod;
   dAppOrigin: string;
+  /**
+   * Peer label for non-web transports (CIP-45 pairing identifier/label),
+   * shown alongside the origin so reads and approvals name the same peer.
+   */
+  peerLabel?: string;
   params: Cip30RequestParams;
   network?: string | number;
+  /** Governance extension state negotiated at enable time (CIP-95: cip 95). */
+  extensions?: Cip30Extension[];
   signingTransport?: string;
   createdAt?: string;
   expiresAt?: string;
@@ -376,7 +473,10 @@ export function summaryFromRequest(
     summary?: Cip30TxSummary;
   };
   const summary: Cip30TxSummary = { ...(params.summary || {}) };
-  if (summary.network === undefined && request.network !== undefined) {
+  // The appliance request network is authoritative: a dApp-supplied summary
+  // must never move the approval badge to another network. The modal
+  // surfaces a conflict warning when the two disagree.
+  if (request.network !== undefined) {
     summary.network = request.network;
   }
   const fee = (params as { fee?: unknown }).fee;
@@ -480,6 +580,13 @@ export function validateApprovalRequest(raw: unknown): Cip30ApprovalRequest {
   if (typeof raw.network === 'string' || typeof raw.network === 'number') {
     request.network = raw.network;
   }
+  if (typeof raw.peerLabel === 'string' && raw.peerLabel !== '') {
+    request.peerLabel = raw.peerLabel;
+  }
+  if (Array.isArray(raw.extensions)) {
+    const negotiated = negotiateExtensions(raw.extensions);
+    if (negotiated.length > 0) request.extensions = negotiated;
+  }
   if (typeof raw.signingTransport === 'string')
     request.signingTransport = raw.signingTransport;
   if (typeof raw.createdAt === 'string') request.createdAt = raw.createdAt;
@@ -492,15 +599,33 @@ export function validateMethodParams(
   method: Cip30Method,
   params: unknown
 ): Record<string, unknown> {
+  if (!isCip30Method(method)) {
+    throw invalidRequest(`Unknown CIP-30 method: ${String(method)}`);
+  }
   const record = isRecord(params) ? params : {};
   if (method === 'signTx' || method === 'submitTx') {
     record.txHex = validateCborHex(record.txHex, 'txHex');
+    if (typeof record.partialSign !== 'undefined' && typeof record.partialSign !== 'boolean') {
+      throw invalidRequest('signTx partialSign must be a boolean');
+    }
   }
-  if (method === 'signData') {
+  if (method === 'signData' || method === 'cip95.signData') {
     if (typeof record.addr !== 'string' || record.addr === '') {
       throw invalidRequest('signData requires an address');
     }
     record.payloadHex = validateCborHex(record.payloadHex, 'payloadHex');
   }
+  if (method === 'enable') {
+    const options = parseEnableOptions(record);
+    record.extensions = negotiateExtensions(options.extensions);
+  }
   return record;
+}
+
+/** Narrow an untrusted method string to a known CIP-30 method (CIP-45 dispatch). */
+export function toCip30Method(value: unknown): Cip30Method {
+  if (!isCip30Method(value)) {
+    throw invalidRequest(`Unknown CIP-30 method: ${String(value)}`);
+  }
+  return value;
 }

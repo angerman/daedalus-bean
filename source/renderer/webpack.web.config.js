@@ -12,7 +12,7 @@ const basePlugins = (baseConfig.plugins || []).filter(
 
 module.exports = {
   ...baseConfig,
-  entry: ['./source/web-shim/bootstrap.ts', './source/renderer/index.ts'],
+  entry: ['./source/web-shim/bootstrap.ts'],
   output: {
     path: path.join(process.cwd(), 'dist/web'),
     publicPath: '/',
@@ -29,6 +29,8 @@ module.exports = {
     ...baseConfig.resolve,
     alias: {
       ...baseConfig.resolve.alias,
+      // ProvidePlugin also injects this path into fully specified ESM imports.
+      'process/browser$': require.resolve('process/browser.js'),
       [path.join(__dirname, 'app/api/utils/request')]: path.join(
         __dirname,
         '../web-shim/http/fetchRequest.ts'

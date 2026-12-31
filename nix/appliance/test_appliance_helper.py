@@ -114,5 +114,79 @@ class PeercredTest(unittest.TestCase):
         self.assertEqual(helper.parse_peercred(blob), 999)
 
 
+def _repo_root() -> str:
+    """Walk up from this file to the repository root (the dir holding PLAN.md)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    while True:
+        if os.path.exists(os.path.join(here, "PLAN.md")):
+            return here
+        parent = os.path.dirname(here)
+        if parent == here:
+            raise unittest.SkipTest("repository root not found")
+        here = parent
+
+
+class RepoHygieneTest(unittest.TestCase):
+    """Regression guards for rejected patterns (audit 4 appendix B / P1-5).
+
+    The deliberately insecure RED-PATH helper must never exist in this
+    tree; test collection must never be shadowed by a module-level
+    ``def test():``; and no check may assert a canonical cardano-bean
+    unit disabled while the wallet declares it wanted.
+    """
+
+    def test_no_module_level_test_shadows(self):
+        root = _repo_root()
+        offenders = []
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, "nix")):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            for name in filenames:
+                if not (name.startswith("test_") and name.endswith(".py")):
+                    continue
+                with open(os.path.join(dirpath, name), encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("def test("):
+                            offenders.append(os.path.join(dirpath, name))
+                            break
+        self.assertEqual(offenders, [])
+
+    def test_no_red_path_references(self):
+        # Needles are assembled so this file itself does not contain them.
+        needles = ["daedalus-" + "red-path", "daedalus_" + "red_" + "path"]
+        root = _repo_root()
+        offenders = []
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "dist", "result"}
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for name in filenames:
+                if name == "CHANGELOG.md":
+                    continue
+                if not name.endswith((".py", ".nix", ".md", ".ts", ".js", ".mjs", ".json")):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        text = fh.read()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if any(n in text for n in needles):
+                    offenders.append(path)
+        self.assertEqual(offenders, [])
+
+    def test_no_blanket_cardano_bean_disable(self):
+        root = _repo_root()
+        offenders = []
+        for name in ("check-nixos-module.nix", "check-multi-network.nix", "check-images.nix"):
+            for base in ("nix/appliance", "nix/appliance/images"):
+                path = os.path.join(root, base, name)
+                if not os.path.exists(path):
+                    continue
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+                if "cardano-bean" in text and "enable = false" in text:
+                    offenders.append(path)
+        self.assertEqual(offenders, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,16 +1,23 @@
 # bean-daedalus SD card images — zero-SSH, signed OTA, rollback
 
-Flashable, reproducible NixOS `aarch64-linux` SD images for the Daedalus
-appliance. Build off-box; no Node.js/Electron runs on the appliance.
+Build on an aarch64-linux builder with the static web bundle and both
+Gradle installDist directories. The Pi runs Java 25 and Caddy.
 
 ```sh
-nix build .#images.rockpi4b   # or rpi4 / rpi5 / rock5b
-# -> .img.zst (zstd-compressed); flash with zstd -d | dd, or balenaEtcher
+export DAEDALUS_WEB_DIST="$PWD/dist/web"
+export BEAN_WALLET_DIST="$HOME/Projects/bitgongjakso/bean-ops-daedalus-wallet/bean-wallet/build/install/bean-wallet"
+export CARDANO_BEAN_DIST="$HOME/Projects/iohk/cardano-bean/node-app/build/install/node-app"
+nix build --impure .#images.rockpi4b   # or rpi4 / rpi5 / rock5b
 ```
 
-Off-box packages (`daedalusWebPackage`, `beanWalletPackage`) are required,
-exactly as in `../bean-daedalus-module.nix`; supply them via
-`images/default.nix` `extraModules` from your host configuration.
+The stock image uses mainnet. Supply a compatible extlinux-capable SPI
+U-Boot on the ROCK Pi 4B before booting. The image does not flash SPI.
+Provision the DATA drive below, including the node snapshot under
+`cardano-bean/snapshot` and a wallet administrator in the
+`bean-wallet` vault. Keep both private and owned by their service users.
+Authentication and secure cookies are mandatory. Mainnet hot wallets
+are disabled. For custom packages or networks, import `default.nix`
+with your own `extraModules` in place of `off-box.nix`.
 
 | File | Purpose |
 |---|---|
@@ -54,12 +61,34 @@ downgrade / low-RAM manifests, and writes `/run/daedalus-ota/status.json`
 (read by `source/web-shim/ui/ApplianceUpdateBanner.ts`). It never reboots.
 Install happens only after explicit operator confirmation
 (`POST /api/appliance/update/apply`, `X-Daedalus-Request: 1` ->
-`daedalus-ota.py --apply --confirm`), which stages the generation with
-`triesLeft = 2`. `daedalus-boot-healthcheck.service` then requires
-caddy + bean-wallet + cardano-bean active and `https://127.0.0.1/healthz`
-within 90 s; failure reboots into the previous known-good generation.
-Wallet/node/Caddy state lives on the separate DATA partition
-(`/var/lib/cardano-bean`, `/var/lib/bean-wallet`, `/var/lib/caddy`).
+`daedalus-ota.py --apply --confirm`), which records the booted
+generation as the rollback target, installs the new generation as the
+boot default (`switch-to-configuration boot`), and arms `triesLeft = 2`.
+`daedalus-boot-healthcheck.service` then requires caddy + bean-wallet
+(+ cardano-bean unless `nodeRequired = false` in light-kalxas mode)
+active and `https://localhost:8443/healthz` (verified with Caddy’s local CA) — a Caddy-owned endpoint, never
+the SPA fallback — within 90 s. A failed check consumes a try. When the budget runs out,
+the unit selects the recorded previous generation and reboots.
+This requires userspace to start. It cannot recover a pre-systemd boot failure.
+
+The operator must first import the candidate system closure into the Nix
+store. Apply checks `nix-store --verify-path` and compares the signed
+`sha256` to the recursive `nix-hash --type sha256` of that system path.
+The check timer does not download or install a closure.
+
+State lives on ONE DATA partition mounted at `/var/lib/daedalus-data`
+(ext4, label `DATA`, required mount — an absent partition fails the
+boot closed instead of running stateless on the SD rootfs). The four
+state dirs (`cardano-bean`, `bean-wallet`, `caddy`, `daedalus-ota`) are
+bind-mounted from DATA subdirectories created by
+`daedalus-data-dirs.service`. Provisioning: create a `DATA`-labelled
+ext4 partition on the NVMe/USB drive before first boot; nothing else
+creates it for you.
+
+There is intentionally no secondary privileged helper path in this
+tree: every root action runs through `daedalus-appliance-helper.py`
+over the pinned AF_UNIX socket, and `test_appliance_helper.py` carries
+a regression guard that fails the suite if such a bypass is ever added.
 
 ## Verification
 

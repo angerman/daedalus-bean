@@ -284,21 +284,25 @@ describe('switchNetwork bridge call', () => {
   it('falls back to local preview apply on 404 and on offline fetch', async () => {
     const onSwitch = jest.fn();
     global.fetch = jest.fn(async () => jsonResponse({}, 404)) as unknown as typeof fetch;
+    await expect(switchNetwork({ network: 'preview', mode: 'full-node' }, { onSwitch }))
+      .rejects.toThrow('did not confirm');
+    expect(onSwitch).not.toHaveBeenCalled();
     const notFound = await switchNetwork(
-      { network: 'preview', mode: 'full-node' }, { onSwitch }
+      { network: 'preview', mode: 'full-node' }, { onSwitch, staticPreview: true }
     );
     expect(notFound.preview).toBe(true);
     expect(onSwitch).toHaveBeenCalledWith({ network: 'preview', mode: 'full-node' });
 
     global.fetch = jest.fn(async () => { throw new Error('offline'); }) as unknown as typeof fetch;
     const offline = await switchNetwork(
-      { network: 'preprod', mode: 'light-kalxas' }, { reloadOnSwitch: false }
+      { network: 'preprod', mode: 'light-kalxas' }, { reloadOnSwitch: false, staticPreview: true }
     );
     expect(offline.preview).toBe(true);
     expect(getCurrentSelection().network).toBe('preprod');
   });
 
   it('rejects bridge errors without changing the selection', async () => {
+    global.fetch = jest.fn(async () => jsonResponse({}, 200)) as unknown as typeof fetch;
     await switchNetwork({ network: 'mainnet', mode: 'full-node' }, { reloadOnSwitch: false });
     global.fetch = jest.fn(async () =>
       jsonResponse({ message: 'boom' }, 500)) as unknown as typeof fetch;

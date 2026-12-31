@@ -78,13 +78,23 @@ let
     (has "/var/lib/cardano-bean/mainnet" tmpA)
     ((servicesOf cfgA).cardano-bean-quantum-dingo.serviceConfig.User == "cardano-bean")
     ((servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.User == "bean-wallet")
-    (has "--magic 165" (servicesOf cfgA).cardano-bean-quantum-dingo.serviceConfig.ExecStart)
-    (has "--magic 764824073" (servicesOf cfgA).cardano-bean-mainnet.serviceConfig.ExecStart)
-    (has "--state-dir /var/lib/cardano-bean/preprod" (servicesOf cfgA).cardano-bean-preprod.serviceConfig.ExecStart)
+    (has "--magic 165" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
+    (has "--magic 764824073" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (has "--db-dir /var/lib/cardano-bean/preprod" (servicesOf cfgA).cardano-bean-preprod.serviceConfig.ExecStart)
     (has "--no-hot-wallets" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
     (has "--allow-hot-wallets" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
     (has "index.kalxas.com/qd-scan/api/v1" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
-    (has "--mode light-kalxas" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    # ServeConfig.parse accepts --kalxas-urls (network=url,...); the wallet
+    # must never be started with the non-existent --mode/--kalxas-base flags.
+    (has "--kalxas-urls mainnet=https://mainnet.kalxas.rest/api/v1,preprod=https://preprod.kalxas.rest/api/v1,preview=https://preview.kalxas.rest/api/v1,quantum-dingo=https://index.kalxas.com/qd-scan/api/v1"
+      (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (!has "--mode " (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (!has "--kalxas-base" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    # Light-kalxas boots no local nodes (P1-4): node units exist but are
+    # not wanted at boot, and the wallet does not order on them.
+    (((servicesOf cfgA).cardano-bean-mainnet.wantedBy or [ ]) == [ ])
+    (((servicesOf cfgA).bean-wallet-mainnet.wants or [ ]) == [ ])
+    (((servicesOf cfgA).bean-wallet-mainnet.after or [ ]) == [ ])
     # Stage 2 Part 1: per-net wallet appliance flags + polkit gate.
     (has "--ota-status-file /run/daedalus-ota/status.json" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
     (has "--tailscale-bin /run/current-system/sw/bin/daedalus-tailscale" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
@@ -113,6 +123,11 @@ let
     (!builtins.hasAttr "cardano-bean-quantum-dingo" (servicesOf cfgB))
     (has "/var/lib/cardano-bean/mainnet" tmpB)
     (!has "/var/lib/cardano-bean/preprod" tmpB)
+    # Full-node boot: node unit wanted at boot, wallet orders on it (P1-4),
+    # and the shared kalxas-urls map is still passed (parser-accepted).
+    (lib.elem "multi-user.target" ((servicesOf cfgB).cardano-bean-mainnet.wantedBy or [ ]))
+    (lib.elem "cardano-bean-mainnet.service" ((servicesOf cfgB).bean-wallet-mainnet.wants or [ ]))
+    (has "--kalxas-urls mainnet=" (servicesOf cfgB).bean-wallet-mainnet.serviceConfig.ExecStart)
   ];
 in
 assert lib.all (x: x) assertionsA;

@@ -14,9 +14,9 @@
 #
 # daedalus-boot-healthcheck runs at boot: within 90s it requires caddy,
 # bean-wallet and the cardano-bean unit active plus
-# https://127.0.0.1/healthz. Success marks the generation healthy;
-# failure reboots so the boot counter falls back to the previous
-# known-good generation.
+# https://localhost:8443/healthz. Success marks the generation healthy;
+# a failed staged generation consumes a userspace boot attempt. No
+# automatic recovery is possible before systemd reaches this service.
 { config, lib, pkgs, ... }:
 
 let
@@ -35,6 +35,7 @@ let
     "--current-version ${lib.escapeShellArg cfg.currentVersion}"
     "--status-file ${lib.escapeShellArg cfg.statusFile}"
     "--state-file /var/lib/daedalus-ota/boot-counter.json"
+    "--previous-generation-file /var/lib/daedalus-ota/previous-generation"
     "--tries-left ${toString cfg.bootTriesLeft}"
   ]);
 
@@ -42,31 +43,32 @@ let
   # for --apply (daemon appends --apply --confirm; manifest/pubkeys/
   # version are baked here from Nix config, never client-supplied).
   otaDirectBin = pkgs.writeShellScriptBin "daedalus-ota-direct" ''
-    exec ${otaScript} ${otaCommonArgs} "$@"
+    [ "$#" -eq 2 ] && [ "$1" = --apply ] && [ "$2" = --confirm ] || exit 2
+    exec ${pkgs.systemd}/bin/systemctl start daedalus-ota-apply.service
   '';
 
   healthcheckScript = pkgs.writeShellScriptBin "daedalus-boot-healthcheck" ''
-    set -u
+    set -eu
     state_dir=/var/lib/daedalus-ota
     install -d -m 0755 "$state_dir" /run/daedalus-ota
-    if ${otaScript} --healthcheck \
-         --node-unit ${lib.escapeShellArg cfg.nodeServiceName} \
+    if ${otaScript} --healthcheck --settle-boot \
+         ${lib.optionalString (!cfg.nodeRequired) "--node-unit="} \
+         ${lib.optionalString cfg.nodeRequired "--node-unit ${lib.escapeShellArg cfg.nodeServiceName}"} \
+         --health-ca-file ${lib.escapeShellArg cfg.healthCaFile} \
          --health-url ${lib.escapeShellArg cfg.healthUrl} \
          --health-timeout ${toString cfg.healthTimeoutSeconds}; then
       printf '{"status":"healthy","checkedAt":"%s"}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state_dir/boot-health.json.tmp"
       mv "$state_dir/boot-health.json.tmp" "$state_dir/boot-health.json"
-      # Mark generation healthy: clear the boot-failure counter so the
-      # bootloader keeps this entry as the default.
+      # Python consumed the pending generation before reporting success.
       rm -f "$state_dir/boot-failed"
-      ${pkgs.systemd}/bin/systemctl start boot-complete.target || true
+      ${pkgs.systemd}/bin/systemctl --no-block start boot-complete.target || true
       exit 0
     fi
     printf '{"status":"unhealthy","checkedAt":"%s"}\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state_dir/boot-health.json"
     touch "$state_dir/boot-failed"
-    echo "daedalus-ota: post-boot healthcheck FAILED; rebooting into previous generation" >&2
-    ${pkgs.systemd}/bin/systemctl reboot --force || ${pkgs.systemd}/bin/systemctl reboot
+    exit 1
   '';
 in
 {
@@ -111,13 +113,30 @@ in
     nodeServiceName = lib.mkOption {
       type = lib.types.str;
       default = "cardano-bean-mainnet.service";
-      description = "cardano-bean unit the boot healthcheck requires active.";
+      description = "cardano-bean unit the boot healthcheck requires active (ignored when nodeRequired = false).";
+    };
+
+    nodeRequired = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether the post-boot healthcheck requires the cardano-bean unit.
+        Set to false in light-kalxas mode, which boots no local node:
+        requiring it there would fail every boot and reboot-loop the
+        appliance (P1-4). Caddy + bean-wallet are always required.
+      '';
     };
 
     healthUrl = lib.mkOption {
       type = lib.types.str;
-      default = "https://127.0.0.1/healthz";
+      default = "https://localhost:8443/healthz";
       description = "Local HTTPS health endpoint probed after boot.";
+    };
+
+    healthCaFile = lib.mkOption {
+      type = lib.types.str;
+      default = "${config.systemd.services.caddy.environment.XDG_DATA_HOME}/caddy/pki/authorities/local/root.crt";
+      description = "CA certificate for the dedicated Caddy loopback health endpoint.";
     };
 
     healthTimeoutSeconds = lib.mkOption {
@@ -148,8 +167,8 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.bootTriesLeft >= 1;
-        message = "services.bean-daedalus-ota.bootTriesLeft must be >= 1.";
+        assertion = cfg.bootTriesLeft >= 1 && cfg.bootTriesLeft <= 10;
+        message = "services.bean-daedalus-ota.bootTriesLeft must be between 1 and 10.";
       }
       {
         assertion = cfg.healthTimeoutSeconds > 0;
@@ -167,6 +186,7 @@ in
         StateDirectory = "daedalus-ota";
         RuntimeDirectory = "daedalus-ota";
         RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
         UMask = "0022";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
@@ -192,39 +212,45 @@ in
     # The unit exists so the command is pinned, reviewable and logged.
     systemd.services.daedalus-ota-apply = {
       description = "Daedalus OTA apply (only via explicit operator confirmation)";
+      path = [ config.nix.package pkgs.systemd ];
+      after = [ "daedalus-boot-healthcheck.service" ];
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${otaScript} --apply --confirm ${otaCommonArgs} --state-file /var/lib/daedalus-ota/boot-counter.json";
+        TimeoutStartSec = "165s";
+        ExecStart = "${otaScript} --apply --confirm ${otaCommonArgs}";
         StateDirectory = "daedalus-ota";
         RuntimeDirectory = "daedalus-ota";
         RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
         UMask = "0022";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
-        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" "/nix" "/boot" ];
+        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" "/nix/var/nix" "/boot" ];
       };
     };
 
     systemd.services.daedalus-boot-healthcheck = {
       description = "Daedalus post-boot healthcheck with automatic rollback reboot";
-      after = [ "caddy.service" "bean-wallet.service" cfg.nodeServiceName ];
+      path = [ config.nix.package pkgs.systemd ];
+      after = [ "caddy.service" "bean-wallet.service" ] ++ lib.optional cfg.nodeRequired cfg.nodeServiceName;
       wants = [ "caddy.service" "bean-wallet.service" ];
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         Type = "oneshot";
-        TimeoutStartSec = "${toString (cfg.healthTimeoutSeconds + 30)}s";
+        TimeoutStartSec = "${toString (cfg.healthTimeoutSeconds + 120)}s";
         ExecStart = "${healthcheckScript}/bin/daedalus-boot-healthcheck";
         StateDirectory = "daedalus-ota";
         RuntimeDirectory = "daedalus-ota";
         RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
         UMask = "0022";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
-        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" ];
+        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" "/nix/var/nix" "/boot" ];
       };
     };
 

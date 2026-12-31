@@ -8,26 +8,26 @@ Daedalus Bean ROCK Pi appliance (LAN `https://bean.local` or Tailscale
 
 ## Security model — zero keys in the extension
 
-- The extension stores **only** two things in `chrome.storage.local`:
-  the appliance origin you configure and the list of dApp origins you have
-  approved. It never stores, generates, or transmits wallet secrets of any
-  kind — there is no code path that could exfiltrate a key that does not exist here.
+- The extension stores appliance settings, approved dApp origins and
+  negotiated extensions in `chrome.storage.local`. Each enabled API instance
+  compares the network ID and public reward addresses in memory. If they
+  change, call `enable()` again after an `APIError` with code `-4`.
 - Read calls (`getBalance`, `getUtxos`, addresses, …) proxy to
   `${applianceOrigin}/api/cip30/<method>` with `credentials: 'include'`
   (your appliance session / passkey cookie), `X-Daedalus-Request: 1`
   (CSRF guard), and `X-CIP30-DApp-Origin: <origin>` so the appliance can
   audit and scope every call.
-- Signing and submission calls (`enable` on first connect, `signTx`,
-  `signData`, `submitTx`) never touch the extension. The background worker
+- Signing and submission calls (`enable` on first connect or upgrade, `signTx`,
+  `signData`, `submitTx`) require approval on the appliance. The background worker
   creates a short-lived request at `${applianceOrigin}/api/cip30/requests`
   and opens `${applianceOrigin}/cip30/approve?req=<id>` — the appliance's
   origin-bound approval page — where **you** review the exact transaction
   and sign with your hardware wallet (WebHID Ledger / Trezor) or the
   testnet vault in the Daedalus web app. The worker polls for your
-  decision for up to 180 s, then fails closed as user-declined.
+  decision for up to 180 s. Timeouts return `APIError` code `-2`.
 - Permissions are minimal: `storage` + `activeTab`, plus an *optional*
-  host permission requested at runtime for exactly the appliance origin
-  you save. There is no broad `<all_urls>` data harvesting: the content
+  host permission requested at runtime for the appliance host
+  you save. Requests use the exact configured origin, including its port. There is no broad `<all_urls>` data harvesting: the content
   script's match pattern exists only to inject the CIP-30 provider so
   dApps can find it; it reads no page data.
 - Appliance URLs must be `https://` (strictly validated). Plain
@@ -69,5 +69,51 @@ to its origin (one click, immediate).
 node --test extension/daedalus-bean-bridge/test.mjs
 ```
 
-For Safari / iOS or any extension-free browser, the same appliance speaks
-CIP-45 (WebRTC/QR peer-connect) — see `source/web-shim/cip45/`.
+## Packaging
+
+Run `node extension/daedalus-bean-bridge/package.mjs` from the repository root.
+The extension's `dist/` directory receives two unsigned ZIPs. Chrome uses a
+service worker. Firefox uses a background script. To test Firefox locally,
+extract the Firefox ZIP and select its `manifest.json` in
+`about:debugging#/runtime/this-firefox` under **Load Temporary Add-on**.
+Release distribution requires Mozilla signing.
+
+To request governance access, call
+`window.cardano.daedalusBean.enable({ extensions: [{ cip: 95 }] })`. Check
+`await api.getExtensions()` before calling `api.cip95.getPubDRepKey()`,
+`api.cip95.getRegisteredPubStakeKeys()`,
+`api.cip95.getUnregisteredPubStakeKeys()` or `api.cip95.signData()`.
+Use `api.signTx()` for Conway transactions.
+
+## PeerConnect without the extension
+
+Sign in at `/cip45/connect` on the appliance and paste the dApp’s
+`web+cardano://connect/v1?identifier=…` URI. Connecting uses PeerJS
+signaling at `0.peerjs.com`. Check the peer identifier with the dApp before
+approving access. The displayed peer name is supplied by the peer.
+Each connection gets a separate grant. Disconnect to close the channel.
+
+Selecting a network different from the wallet service pauses wallet and
+CIP requests. Switch back or run a service configured for the selected
+network and its own vault and node socket.
+
+## Browser integration test
+
+Build the wallet with `:bean-wallet:installDist` and set `BEAN_WALLET_BIN`
+to the absolute path to its launcher. Install the reference dApp and local
+signaling server separately from the production bundle. From the repo root
+run the following with Node 24, Chrome and the web build dependencies.
+
+```sh
+peer_dir="$(mktemp -d)"
+corepack yarn@1.22.21 --cwd "$peer_dir" add --ignore-scripts --non-interactive \
+  peer@1.0.2 @fabianbormann/cardano-peer-connect@1.2.21
+export BEAN_PEER_CONNECT_JS="$peer_dir/node_modules/@fabianbormann/cardano-peer-connect/dist/index.js"
+export BEAN_PEER_SERVER="$peer_dir/node_modules/peer"
+node source/web-shim/tests/appliance-e2e-full.mjs --rebuild
+```
+
+Chrome uses a temporary profile unless `BEAN_CHROME_PROFILE` is set.
+The suite runs the wallet with a mock node and a disposable vault. It
+uses local test services for Kalxas, network control, Tailscale and OTA
+staging. It cannot qualify hardware, fleet updates or live submission.

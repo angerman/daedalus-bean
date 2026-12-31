@@ -40,7 +40,7 @@ let
     else "${cfg.daedalusWebPackage}/share/daedalus-web";
 
   # Strict CSP; Trezor Connect origins are added only when explicitly enabled.
-  connectSrc = "connect-src 'self'"
+  connectSrc = "connect-src 'self' https://0.peerjs.com wss://0.peerjs.com"
     + lib.optionalString cfg.enableTrezorConnect " https://connect.trezor.io http://127.0.0.1:21325";
   contentSecurityPolicy = lib.concatStringsSep "; " [
     "default-src 'self'"
@@ -49,6 +49,7 @@ let
     "img-src 'self' data: blob:"
     "font-src 'self'"
     connectSrc
+    (if cfg.enableTrezorConnect then "frame-src https://connect.trezor.io" else "frame-src 'none'")
     "frame-ancestors 'none'"
     "base-uri 'none'"
     "form-action 'self'"
@@ -93,8 +94,7 @@ let
       }
     }
     # Appliance control (Tailscale pairing / OTA status+apply). Bean-wallet
-    # itself enforces auth + X-Daedalus-Request: 1 + exact approved-origin
-    # CORS on /api/cip30/*; Caddy adds no CORS headers anywhere.
+    # enforces authentication and CSRF. Neither server grants CORS.
     handle /api/appliance/* {
       reverse_proxy unix//run/bean-wallet/http.sock {
         ${mtlsHeaderDirective}
@@ -104,6 +104,12 @@ let
       reverse_proxy unix//run/bean-wallet/http.sock {
         ${mtlsHeaderDirective}
       }
+    }
+    # Local health endpoint for the OTA post-boot healthcheck (P0-2):
+    # answered by Caddy itself (never proxied, never the SPA fallback),
+    # so a 200 proves the TLS + proxy configuration is live.
+    handle /healthz {
+      respond "ok" 200
     }
     handle {
       root * ${daedalusWebRoot}
@@ -485,6 +491,7 @@ in
           "--node-socket ${cfg.nodeSocket}"
           "--node-status-file ${cfg.nodeStatusFile}"
           "--vault-dir /var/lib/bean-wallet"
+          "--require-auth --secure-cookies"
           "--allowed-hosts ${lib.concatStringsSep "," allowedHosts}"
           (if cfg.noHotWallets then "--no-hot-wallets" else "--allow-hot-wallets")
           (lib.optionalString cfg.sovereignMode "--sovereign-mode")
@@ -576,7 +583,6 @@ in
         Group = "bean-wallet";
         RuntimeDirectory = "daedalus-appliance";
         RuntimeDirectoryMode = "0750";
-        RuntimeDirectoryGroup = "bean-wallet";
         Restart = "on-failure";
         RestartSec = "3s";
         NoNewPrivileges = true;
@@ -624,6 +630,16 @@ in
       '';
 
       virtualHosts = lib.mkMerge [
+        {
+          "https://localhost:8443".extraConfig = ''
+            bind 127.0.0.1
+            tls internal {
+              protocols tls1.3
+            }
+            respond /healthz "ok" 200
+            respond 404
+          '';
+        }
         (lib.mkIf cfg.enableLan {
           "${builtins.head cfg.lanHosts}" = {
             serverAliases = builtins.tail cfg.lanHosts;
@@ -649,6 +665,7 @@ in
 
     systemd.services.caddy = lib.mkMerge [
       {
+        environment.XDG_DATA_HOME = "/var/lib/caddy/.local/share";
         serviceConfig = {
           MemoryHigh = "96M";
           MemoryMax = "160M";

@@ -105,6 +105,9 @@ let
     (!has "--network-ctl-bin" svcA.ExecStart)
     (has "handle /api/appliance/*" caddyfileA)
     (has "handle /api/cip30/*" caddyfileA)
+    # Caddy-owned /healthz (never proxied, never the SPA fallback) so the
+    # OTA post-boot check proves the TLS + proxy config is live.
+    (has "handle /healthz" caddyfileA)
     (svcA.NoNewPrivileges == true)
     (builtins.hasAttr "daedalus-appliance-helper" cfgA.config.systemd.services)
     (has "daedalus-appliance-helper.py daemon"
