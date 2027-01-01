@@ -114,6 +114,21 @@ node source/web-shim/tests/appliance-e2e-full.mjs --rebuild
 ```
 
 Chrome uses a temporary profile unless `BEAN_CHROME_PROFILE` is set.
-The suite runs the wallet with a mock node and a disposable vault. It
+The suite runs the wallet with a mock node and a disposable vault.
+
+The packaged Chrome extension has its own browser E2E. It unpacks
+`dist/daedalus-bean-bridge-chrome.zip` into a temp dir, loads it into real
+headless Chrome over CDP (`Extensions.loadUnpacked`; branded Chrome 137+
+ignores `--load-extension`), and drives the service worker, popup, in-page
+provider and appliance approval page against `bean-wallet serve --mock-node`:
+
+```sh
+node extension/daedalus-bean-bridge/package.mjs
+BEAN_WALLET_BIN=/path/to/bean-wallet node source/web-shim/tests/extension-e2e.mjs
+```
+
+Headless Chrome cannot accept the native `chrome.permissions.request` prompt,
+so the script pre-sets the appliance origin in `chrome.storage.local` and then
+exercises the popup's Test connection, Connected dApps and Revoke paths. It
 uses local test services for Kalxas, network control, Tailscale and OTA
 staging. It cannot qualify hardware, fleet updates or live submission.
