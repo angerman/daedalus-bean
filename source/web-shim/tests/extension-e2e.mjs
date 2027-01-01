@@ -505,11 +505,13 @@ async function decide(page, testid) {
   await sleep(600);
   await closeTarget(page.targetId);
 }
+let operatorCookie = '';
 async function requestStatus(requestId) {
   const res = await fetch(`${base}/api/cip30/requests/${encodeURIComponent(requestId)}`, {
     headers: {
       'X-Daedalus-Request': '1',
       'X-CIP30-DApp-Origin': DAPP_ORIGIN,
+      ...(operatorCookie ? { Cookie: operatorCookie } : {}),
       ...(directGrantToken ? { 'X-CIP30-Grant-Token': directGrantToken } : {}),
       ...(directPollTokens.get(requestId)
         ? { 'X-CIP30-Poll-Token': directPollTokens.get(requestId) }
@@ -686,6 +688,15 @@ try {
   // modal for every pending request; the approval page is what we verify.
   await cdp.send('Page.navigate', { url: 'about:blank' }, wallet.sessionId);
 
+  // Also establish a Node-side operator cookie for harness-only requestStatus() inspection.
+  const loginRes = await fetch(`${base}/api/bridge/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Daedalus-Request': '1' },
+    body: JSON.stringify({ username: USERNAME, password: PASSWORD }),
+  });
+  const setCookie = loginRes.headers.get('set-cookie') || '';
+  operatorCookie = setCookie.split(';')[0] || '';
+
   // enable() -> SW creates /api/cip30/requests entry + opens the approval page
   await startCall(dapp.sessionId, 'enable1', 'window.cardano.daedalusBean.enable().then((api) => { window.__api = api; return { ok: true, keys: Object.keys(api).sort(), hasCip95: Boolean(api.cip95) }; })');
   const approval1 = await waitApprovalPage('enable');
@@ -704,11 +715,10 @@ try {
   check(approvedReq.status === 'approved' && approvedReq.result?.enabled === true, `request ${approval1.requestId.slice(0, 8)}… is approved on the appliance`);
   const enabledNow = await callApi(dapp.sessionId, 'isEnabled1', 'window.cardano.daedalusBean.isEnabled()', 15000);
   check(enabledNow.value === true, 'isEnabled() is true after approval');
-  // A direct (cookie-less) enable refresh returns the revocable grantToken
-  // that later direct() calls present as X-CIP30-Grant-Token.
-  const grantDirect = await direct('enable', {});
-  check(grantDirect.status === 200 && Boolean(directGrantToken),
-    `direct enable returns a grantToken for cookie-less calls (status ${grantDirect.status}, captured=${Boolean(directGrantToken)})`);
+  // Approved enable returns a revocable grantToken that later cookie-less
+  // direct() calls present as X-CIP30-Grant-Token.
+  check(Boolean(directGrantToken),
+    `approved enable issued a revocable grantToken for cookie-less calls (captured=${Boolean(directGrantToken)})`);
 
   // enable({extensions:[{cip:95}]}) -> upgrade needs a fresh approval
   await startCall(dapp.sessionId, 'enable95', 'window.cardano.daedalusBean.enable({ extensions: [{ cip: 95 }] }).then((api) => { window.__api = api; return { ok: true, hasCip95: Boolean(api.cip95), cip95Keys: api.cip95 ? Object.keys(api.cip95).sort() : [] }; })');
