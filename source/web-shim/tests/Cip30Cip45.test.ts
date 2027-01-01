@@ -1,3 +1,4 @@
+import { bech32 } from 'bech32';
 import {
   declinedError,
   formatAda,
@@ -66,6 +67,7 @@ function em(pairs: Array<[string, string]>): string {
 
 const TX_ID_HEX = 'aa'.repeat(32);
 const ADDR_HEX = '61' + '11'.repeat(28);
+const ADDR_BECH32 = bech32.encode('addr', bech32.toWords(Buffer.from(ADDR_HEX, 'hex')), 1023);
 const STAKE_HASH_HEX = '22'.repeat(28);
 const DREP_HASH_HEX = '33'.repeat(28);
 /* Minimal valid Conway payment body: 1 input, 1 output (3 ADA), fee 170000. */
@@ -349,9 +351,11 @@ describe('Cip30ApprovalModal rendering', () => {
     expect(el?.textContent).toContain('0.179 ADA');
     expect(el?.textContent).toContain('BEAN');
     expect(el?.textContent).toContain(SCRIPT_HASH);
-    // …plus the authoritative decoded bytes (1 output of 3 ADA, 0.17 ADA fee).
+    // …plus the authoritative decoded bytes (1 output of 3 ADA, 0.17 ADA fee),
+    // with the mainnet enterprise address printed as bech32 `addr1…`.
     expect(el?.textContent).toContain('Output 0: 3 ADA');
-    expect(el?.textContent).toContain(ADDR_HEX);
+    expect(el?.textContent).toContain(`→ ${ADDR_BECH32}`);
+    expect(ADDR_BECH32.startsWith('addr1')).toBe(true);
     expect(el?.textContent).toContain('Fee: 0.17 ADA');
     // Action-specific approve label.
     expect(
@@ -898,7 +902,7 @@ describe('Cip45PeerConnect dispatch', () => {
     peer.attachChannel(channel);
     for (const bad of [{ method: 'getBalance' }, { id: 1, method: 'getBalance', params: [] }]) {
       const response = await peer.handleIncoming(JSON.stringify(bad));
-      expect(response.error?.code).toBe(-1);
+      expect(response.error).toMatchObject({ kind: 'APIError', code: -1 });
     }
     const garbage = await peer.handleIncoming('not json');
     expect(garbage.error).toMatchObject({ kind: 'APIError', code: -1 });

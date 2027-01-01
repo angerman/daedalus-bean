@@ -460,6 +460,13 @@ export type Cip30ApprovalRequest = {
   signingTransport?: string;
   createdAt?: string;
   expiresAt?: string;
+  /**
+   * Appliance-derived transaction summary (signTx/submitTx): inputs resolved
+   * against the wallet's UTxOs, own/external outputs, wallet delta, collateral
+   * at risk, mint/burn and `is_valid`. Parsed by Cip30ApplianceSummary; the
+   * modal cross-checks it against its own decode of `txHex`.
+   */
+  summary?: Record<string, unknown>;
 };
 
 export type Cip30Resolution =
@@ -591,6 +598,7 @@ export function validateApprovalRequest(raw: unknown): Cip30ApprovalRequest {
     request.signingTransport = raw.signingTransport;
   if (typeof raw.createdAt === 'string') request.createdAt = raw.createdAt;
   if (typeof raw.expiresAt === 'string') request.expiresAt = raw.expiresAt;
+  if (isRecord(raw.summary)) request.summary = raw.summary;
   return request;
 }
 
