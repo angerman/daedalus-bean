@@ -134,7 +134,9 @@ nix-instantiate --eval --strict nix/appliance/check-nixos-module.nix
 ./node_modules/.bin/jest source/web-shim/tests --no-coverage
 # Real boot (Linux builder with KVM): CI runs this as a flake check.
 nix build .#checks.x86_64-linux.appliance-vm-test
-# Same test for an aarch64-linux builder (e.g. Apple-silicon Linux VM):
+# Same test for an aarch64-linux builder (not the macOS nix-linux-builder:
+# its VirtioFS store rejects copy-then-write derivations such as
+# Caddyfile-formatted and linux-*-modules with "Permission denied"):
 nix build --impure -L --no-link --expr \
   '(import ./nix/appliance/images/appliance-integration-test.nix { system = "aarch64-linux"; }).test'
 ```

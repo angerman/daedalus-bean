@@ -15,10 +15,14 @@
 #           `system` selects the VM architecture (the appliance logic under
 #           test is board-independent). CI runs it as
 #           checks.x86_64-linux.appliance-vm-test (perSystem/appliance.nix);
-#           on an Apple-silicon host with a Linux builder:
+#           on an aarch64-linux builder (KVM or TCG):
 #             nix build --impure -L --no-link --expr \
 #               '(import ./nix/appliance/images/appliance-integration-test.nix {
 #                   system = "aarch64-linux"; }).test'
+#           Not runnable through macOS nix-linux-builder: its VirtioFS
+#           /nix/store enforces file modes even for root, so derivations
+#           that copy a store file and then write to it (Caddyfile-formatted,
+#           linux-*-modules) fail with "Permission denied" before the VM starts.
 #
 # Nodes:
 #   appliance — the functional modules only (no SD-image layer): zero-SSH
