@@ -3,6 +3,10 @@ const webpack = require('webpack');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 
 const baseConfig = require('./webpack.config');
+const {
+  TREZOR_CONNECT_STUB_PATTERN,
+  applyTrezorConnectReplacement,
+} = require('../web-shim/hw/trezorConnectResolution');
 
 const isDevelopment = process.env.NODE_ENV === 'development';
 
@@ -82,6 +86,13 @@ module.exports = {
   },
   plugins: [
     ...basePlugins,
+    // @trezor/connect's `browser` field swaps its core entry for a stub that
+    // throws Method_InvalidPackage; bundle the core instead (the stub is the
+    // only file rewritten, so the asset/worker browser mappings stay).
+    new webpack.NormalModuleReplacementPlugin(
+      TREZOR_CONNECT_STUB_PATTERN,
+      applyTrezorConnectReplacement
+    ),
     new HtmlWebpackPlugin({
       template: 'source/web-shim/index.html',
       inject: 'body',

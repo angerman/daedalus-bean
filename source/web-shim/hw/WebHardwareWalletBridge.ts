@@ -609,8 +609,11 @@ export class WebLedgerTransport {
     });
   }
 
-  /** Send one APDU, return response payload with the status word stripped. */
-  async exchange(apdu: Uint8Array): Promise<Uint8Array> {
+  /**
+   * Send one APDU and return the raw response: payload followed by the
+   * 2-byte status word, exactly as the device answered.
+   */
+  async exchangeRaw(apdu: Uint8Array): Promise<Uint8Array> {
     for (const frame of frameApdu(apdu)) {
       await this.writeFrame(frameToBytes(frame));
     }
@@ -631,29 +634,56 @@ export class WebLedgerTransport {
       received += deframed.payload.length;
       sequence += 1;
     }
-    return parseApduResponse(reassembleHidFrames(frames));
+    return reassembleHidFrames(frames);
+  }
+
+  /** Send one APDU, return response payload with the status word stripped. */
+  async exchange(apdu: Uint8Array): Promise<Uint8Array> {
+    return parseApduResponse(await this.exchangeRaw(apdu));
   }
 
   /**
-   * Ledgerhq Transport-shaped `send` so the @cardano-foundation Ada class can
-   * drive this transport unchanged. Returns a Buffer (Ada expects Buffer).
+   * `@ledgerhq/hw-transport`-shaped `send` so the @cardano-foundation Ada
+   * class can drive this transport unchanged:
+   *  - an arrow-function field, because Ada calls it detached
+   *    (`wrapConvertDeviceStatusError(this.transport.send)(...)`);
+   *  - returns payload + status word as a Buffer, because Ada's
+   *    `stripRetcodeFromResponse` checks and strips the status word itself
+   *    (a payload-only return made it read the last two payload bytes as
+   *    the status word, "Invalid retcode");
+   *  - throws a `TransportStatusError`-shaped error (`statusCode`) when the
+   *    status word is not in `statusList`, which Ada converts into its
+   *    `DeviceStatusError` (e.g. 0x6e09 "Action rejected by user").
    */
-  async send(
+  send = async (
     cla: number,
     ins: number,
     p1: number,
     p2: number,
-    data: Uint8Array = new Uint8Array(0)
-  ): Promise<unknown> {
-    const payload = await this.exchange(buildApdu(cla, ins, p1, p2, data));
+    data: Uint8Array = new Uint8Array(0),
+    statusList: Array<number> = [SW_OK]
+  ): Promise<Buffer> => {
+    const response = await this.exchangeRaw(buildApdu(cla, ins, p1, p2, data));
+    if (response.length < 2) {
+      throw new Error('Ledger APDU response too short');
+    }
+    const sw =
+      (response[response.length - 2] << 8) | response[response.length - 1];
+    if (!statusList.includes(sw)) {
+      const statusCodeStr = sw.toString(16).padStart(4, '0');
+      throw Object.assign(
+        new Error(`Ledger device: UNKNOWN_ERROR (0x${statusCodeStr})`),
+        { name: 'TransportStatusError', statusCode: sw, statusText: 'UNKNOWN_ERROR' }
+      );
+    }
     const BufferCtor = (
       globalThis as { Buffer?: typeof Buffer }
     ).Buffer;
     if (!BufferCtor) {
       throw new Error('Buffer is not available for the Ledger Ada transport');
     }
-    return BufferCtor.from(payload);
-  }
+    return BufferCtor.from(response);
+  };
 }
 
 type CachedLedger = {
@@ -799,12 +829,13 @@ async function loadTrezorConnect(): Promise<TrezorConnectLike | null> {
   }
   if (cachedTrezorConnect) return cachedTrezorConnect;
 
-  // Bundled at build time: the installed '@trezor/connect' package maps its
-  // browser entries via the `browser` field, so the web bundle resolves this
-  // without runtime bare specifiers. (The deprecated '@trezor/connect-web'
-  // entry is not a dependency and must not be referenced.)
+  // Bundled at build time: the Connect core entry of the installed
+  // '@trezor/connect' (its `browser` field would otherwise swap in a stub
+  // that throws Method_InvalidPackage; webpack.web.config.js rewrites that
+  // file, see hw/trezorConnectResolution.js). '@trezor/connect-web' is not
+  // a dependency and must not be referenced.
   try {
-    const mod = (await import('@trezor/connect')) as unknown as {
+    const mod = (await import('./trezorConnectCore')) as unknown as {
       default?: TrezorConnectLike;
     } & TrezorConnectLike;
     const candidate = (mod.default || mod) as TrezorConnectLike;
@@ -829,16 +860,31 @@ async function requireTrezorConnect(): Promise<TrezorConnectLike> {
 }
 
 function assertTrezorSuccess<T>(result: T, operation: string): T {
-  const r = result as { success?: boolean; payload?: { error?: string } };
+  const r = result as {
+    success?: boolean;
+    payload?: { error?: string; code?: string };
+  };
   if (r && r.success === false) {
-    throw new Error(
-      r.payload?.error
-        ? `${operation} failed: ${r.payload.error}`
-        : `${operation} failed`
+    // Keep the Connect error code (e.g. Failure_ActionCancelled) so callers
+    // can tell a device-side cancel from a proof-generation failure.
+    throw Object.assign(
+      new Error(
+        r.payload?.error
+          ? `${operation} failed: ${r.payload.error}`
+          : `${operation} failed`
+      ),
+      { code: r.payload?.code }
     );
   }
   return result;
 }
+
+/**
+ * Transports the in-page Connect core may use, in order: Trezor Bridge /
+ * Suite on this machine (CSP `http://127.0.0.1:21325`, gated by
+ * `enableTrezorConnect`), then WebUSB in Chromium browsers.
+ */
+export const TREZOR_CONNECT_TRANSPORTS = ['BridgeTransport', 'WebUsbTransport'] as const;
 
 async function initTrezorImpl(): Promise<void> {
   try {
@@ -846,8 +892,9 @@ async function initTrezorImpl(): Promise<void> {
     if (!trezor || trezorInitialized) return;
     await trezor.init({
       popup: false,
-      webusb: false,
       debug: false,
+      lazyLoad: false,
+      transports: [...TREZOR_CONNECT_TRANSPORTS],
       manifest: trezorManifest(),
     });
     trezorInitialized = true;
@@ -1020,8 +1067,8 @@ async function ledgerDeriveOrShowAddress(
       const addressType = (data[0] >> 4) & 0xf;
       const hrpBase =
         addressType === 14 || addressType === 15 ? 'stake' : 'addr';
-      const hrp =
-        (data[0] & 0x0f) === 0 ? `${hrpBase}_testnet` : hrpBase;
+      // CIP-5 prefixes: mainnet `addr`/`stake`, testnets `addr_test`/`stake_test`.
+      const hrp = (data[0] & 0x0f) === 0 ? `${hrpBase}_test` : hrpBase;
       return mod.bech32.encode(hrp, mod.bech32.toWords(data), 150);
     }
   } catch {
@@ -1030,12 +1077,17 @@ async function ledgerDeriveOrShowAddress(
   return bytesToHex(data);
 }
 
-async function signTransactionLedgerImpl(
-  request: LedgerSignTransactionRequest
-): Promise<LedgerSignTransactionResponse> {
-  const { transport } = await ensureLedgerTransport({
-    devicePath: request.devicePath,
-  });
+/**
+ * Run `Ada.signTransaction` with an already ledgerjs-shaped request
+ * (`SignTransactionRequest`: `{ tx, signingMode, additionalWitnessPaths?,
+ * options? }`) on the paired device. Used by the CIP-30 hardware signer,
+ * which derives the request from the approved transaction bytes.
+ */
+async function signTransactionLedgerRawImpl(
+  params: unknown,
+  devicePath?: string | null
+): Promise<unknown> {
+  const { transport } = await ensureLedgerTransport({ devicePath });
   let AdaClass: unknown;
   try {
     const mod = (await import(
@@ -1056,7 +1108,13 @@ async function signTransactionLedgerImpl(
     signTransaction: (params: unknown) => Promise<unknown>;
   };
   const ada = new AdaCtor(transport);
-  const signed = (await ada.signTransaction({
+  return ada.signTransaction(params);
+}
+
+async function signTransactionLedgerImpl(
+  request: LedgerSignTransactionRequest
+): Promise<LedgerSignTransactionResponse> {
+  const signed = (await signTransactionLedgerRawImpl({
     signingMode: request.signingMode,
     additionalWitnessPaths: request.additionalWitnessPaths,
     tx: {
@@ -1073,7 +1131,7 @@ async function signTransactionLedgerImpl(
       auxiliaryData: request.auxiliaryData,
       validityIntervalStartStr: request.validityIntervalStartStr,
     },
-  })) as LedgerSignTransactionResponse;
+  }, request.devicePath)) as LedgerSignTransactionResponse;
   return {
     txHashHex: signed.txHashHex,
     witnesses: signed.witnesses,
@@ -1172,6 +1230,18 @@ export const WebHardwareWalletBridge = {
   ): Promise<LedgerSignTransactionResponse> {
     if (!request) throw new Error('signTransactionLedger request is required');
     return signTransactionLedgerImpl(request);
+  },
+
+  /**
+   * Sign with an already ledgerjs-shaped `SignTransactionRequest` (used by
+   * the CIP-30 hardware signer, which derives it from the approved bytes).
+   */
+  async signTransactionLedgerRaw(
+    params: unknown,
+    devicePath?: string | null
+  ): Promise<unknown> {
+    if (!params) throw new Error('signTransactionLedgerRaw params are required');
+    return signTransactionLedgerRawImpl(params, devicePath);
   },
 
   async signTransactionTrezor(request: unknown): Promise<unknown> {
