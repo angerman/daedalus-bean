@@ -172,6 +172,26 @@ nix flake show
 nix develop .#preprod --command which cardano-node
 ```
 
+### Repository-wide flake check
+
+`nix flake check` evaluates every `hydraJobs` derivation, and the
+`x86_64-linux` and `x86_64-windows` installers pull the cardano-node
+haskell.nix build plan through import-from-derivation
+(`nix/internal/common.nix`: `nodeFlake.hydraJobs.x86_64-linux.musl` and
+`legacyPackages.x86_64-linux.hydraJobs.windows`). That plan is built on an
+x86_64-linux builder and is not served by cache.iog.io, so:
+
+- `nix flake check --offline --no-build` fails with
+  `path '...-cardano-node-plan-to-nix-pkgs.drv' is not valid` on any store
+  that does not already hold the plan. This is an invocation limitation,
+  not a missing repository dependency.
+- Run it online with IFD allowed on a host with a working x86_64-linux
+  builder: `nix flake check --no-build --option tarball-ttl 999999999`.
+- On a Mac whose Linux builder cannot modify copied store files (the
+  nix-linux-builder VM enforces store file modes over VirtioFS), evaluate
+  every other output instead and leave the two installers and
+  `checks.x86_64-linux.*` to Linux CI.
+
 ### Clean Nix Store
 
 ```bash
