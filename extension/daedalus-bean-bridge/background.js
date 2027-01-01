@@ -188,17 +188,47 @@
       }
     }
     if (grantTokensMemory[specific]) return grantTokensMemory[specific];
-    /* Fallback: a grant captured before the network was known (enable). */
-    return grantTokensMemory[grantTokenKey(origin)] || null;
+    /* Fallback: a grant captured before the network was known (enable),
+     * retained on promote as the origin's last-known grant. */
+    var fallbackToken = grantTokensMemory[grantTokenKey(origin)] || null;
+    if (fallbackToken) return fallbackToken;
+    /* Network not yet known (e.g. the initial getNetworkId lookup of a
+     * fresh request, after promote moved the fallback to a
+     * network-specific key and the worker restarted): resolve any stored
+     * grant for this origin so the authenticated lookup can attach it. */
+    if (network === undefined || network === null || network === '') {
+      var prefix = origin + '|';
+      var keys = Object.keys(grantTokensMemory);
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i].indexOf(prefix) === 0 && keys[i].length > prefix.length &&
+            grantTokensMemory[keys[i]]) {
+          return grantTokensMemory[keys[i]];
+        }
+      }
+    }
+    return null;
   }
 
   async function setGrantToken(origin, network, token) {
     if (typeof token !== 'string' || !token) return;
     grantTokensMemory[grantTokenKey(origin, network)] = token;
+    /* Keep the fallback in sync as the origin's last-known grant so
+     * unknown-network lookups resolve it (see getGrantToken). */
+    if (network !== undefined && network !== null && network !== '') {
+      grantTokensMemory[grantTokenKey(origin)] = token;
+    }
     await persistGrantTokens();
   }
 
   async function clearGrantToken(origin, network) {
+    if (network === undefined || network === null || network === '') {
+      /* Unknown network: the replayed token may live under any
+       * network-specific key (found via the getGrantToken scan), so
+       * clear every grant for this origin rather than leaving a dead
+       * token behind to be replayed again. */
+      await clearGrantTokensForOrigin(origin);
+      return;
+    }
     delete grantTokensMemory[grantTokenKey(origin, network)];
     delete grantTokensMemory[grantTokenKey(origin)];
     await persistGrantTokens();
@@ -216,12 +246,15 @@
     await persistGrantTokens();
   }
 
-  /* Re-key a pre-network grant under its (origin, network) key once known. */
+  /* Key a pre-network grant under its (origin, network) key once known.
+   * The fallback key is RETAINED as the origin's last-known grant: every
+   * fresh request starts with an unknown network, and its initial
+   * authenticated lookup (getNetworkId) must still find a token to attach
+   * (see getGrantToken). Deleting it here left that lookup unauthenticated. */
   async function promoteGrantToken(origin, network) {
     var fallback = grantTokenKey(origin);
     if (grantTokensMemory[fallback]) {
       grantTokensMemory[grantTokenKey(origin, network)] = grantTokensMemory[fallback];
-      delete grantTokensMemory[fallback];
       await persistGrantTokens();
     }
   }

@@ -105,6 +105,8 @@ let
     (!has "--network-ctl-bin" svcA.ExecStart)
     (has "handle /api/appliance/*" caddyfileA)
     (has "handle /api/cip30/*" caddyfileA)
+    # P1-4: /api/network/* must reach bean-wallet, not the SPA fallback.
+    (has "handle /api/network/*" caddyfileA)
     # Caddy-owned /healthz (never proxied, never the SPA fallback) so the
     # OTA post-boot check proves the TLS + proxy config is live.
     (has "handle /healthz" caddyfileA)
@@ -145,6 +147,8 @@ let
     # Tailscale vhost present, bound to tailscale0.
     (builtins.hasAttr tailscaleFqdn cfgB.config.services.caddy.virtualHosts)
     (has "bind tailscale0" tailscaleVhostB.extraConfig)
+    # P1-4: the shared routes cover the Tailscale vhost too.
+    (has "handle /api/network/*" tailscaleVhostB.extraConfig)
     # Trezor Connect origins extended into the CSP.
     (has "connect.trezor.io" caddyfileB)
     (!has "Access-Control-Allow-Origin" caddyfileB)

@@ -709,16 +709,31 @@ test('enable grantToken is kept in session storage only and sent on later RPC ca
   assert.equal(await bg.api.getGrantToken(DAPP, 0), 'grant-1');
 
   // A subsequent read (with the account context from enable) sends the grant.
+  // The mock backend STRICTLY enforces X-CIP30-Grant-Token on the initial
+  // network lookup (getNetworkId), which runs before the network is known
+  // (promoteGrantToken moved the token to the DAPP|0 key during enable).
+  // A missing token on that first call must be rejected with 403.
   bg.fetchCalls.length = 0;
-  bg.setFetch(withAccount(async (url) => {
+  bg.setFetch(async (url, init) => {
+    if (String(url).endsWith('/getNetworkId')) {
+      if (!init || !init.headers || init.headers['X-CIP30-Grant-Token'] !== 'grant-1') {
+        return { ok: false, status: 403, json: async () => ({ error: { kind: 'APIError', code: -3, info: 'missing grant token' } }) };
+      }
+      return ok(0);
+    }
+    if (String(url).endsWith('/getRewardAddresses')) return ok(REWARDS);
     if (String(url).endsWith('/getBalance')) return ok('1a002dc6c0');
     return ok('ab');
-  }));
+  });
   const balance = await bg.api.handleCip30Request(
     { method: 'getBalance', accountContext: enabled.accountContext, params: {}, dAppOrigin: DAPP },
     { tab: { url: DAPP + '/' } }
   );
   assert.equal(balance, '1a002dc6c0');
+  const networkCall = bg.fetchCalls.find(([url]) => String(url).endsWith('/api/cip30/getNetworkId'));
+  assert.ok(networkCall, 'initial getNetworkId lookup was made');
+  assert.equal(networkCall[1].headers['X-CIP30-Grant-Token'], 'grant-1',
+    'initial network lookup before network is known carries the grant token');
   const balanceCall = bg.fetchCalls.find(([url]) => String(url).endsWith('/api/cip30/getBalance'));
   assert.equal(balanceCall[1].headers['X-CIP30-Grant-Token'], 'grant-1');
 });

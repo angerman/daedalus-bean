@@ -105,6 +105,14 @@ let
         ${mtlsHeaderDirective}
       }
     }
+    # Network switching (NetworkSwitcher same-origin GET
+    # /api/network/kalxas-tip). Without this handle the request falls
+    # through to the SPA fallback and returns index.html (P1-4).
+    handle /api/network/* {
+      reverse_proxy unix//run/bean-wallet/http.sock {
+        ${mtlsHeaderDirective}
+      }
+    }
     # Local health endpoint for the OTA post-boot healthcheck (P0-2):
     # answered by Caddy itself (never proxied, never the SPA fallback),
     # so a 200 proves the TLS + proxy configuration is live.

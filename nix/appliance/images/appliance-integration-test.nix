@@ -112,6 +112,8 @@ let
       # Caddy routes + TLS paths + zero CORS.
       (has "handle /api/appliance/*" caddyfile)
       (has "handle /api/cip30/*" caddyfile)
+      # P1-4: /api/network/* must reach bean-wallet, not the SPA fallback.
+      (has "handle /api/network/*" caddyfile)
       (has "handle /api/bridge/events" caddyfile)
       (has "unix//run/bean-wallet/http.sock" caddyfile)
       (!(has "Access-Control-Allow-Origin" caddyfile))
@@ -265,6 +267,7 @@ let
         # --- Caddy routes, no CORS ---------------------------------------
         machine.succeed("grep -Fq 'handle /api/appliance/*' /etc/caddy/Caddyfile")
         machine.succeed("grep -Fq 'handle /api/cip30/*' /etc/caddy/Caddyfile")
+        machine.succeed("grep -Fq 'handle /api/network/*' /etc/caddy/Caddyfile")
         machine.fail("grep -q Access-Control-Allow-Origin /etc/caddy/Caddyfile")
 
         # --- Helper socket + pinned daemon wiring -------------------------
