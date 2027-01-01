@@ -18,6 +18,7 @@ import {
   assetLabel,
   formatAddress,
   summarizeCollateralAndMint,
+  summarizeGovernance,
   type InspectedAsset,
   type InspectedTx,
 } from './Cip95Contract';
@@ -113,15 +114,18 @@ function assets(value: unknown, what: string): ApplianceAsset[] {
   });
 }
 
+/** Non-negative output index; on the wire a decimal string like every other integer. */
+function outputIndex(value: unknown, what: string): number {
+  const index = decimal(value, what);
+  if (index < BigInt(0) || index > BigInt(Number.MAX_SAFE_INTEGER)) return malformed(what);
+  return Number(index);
+}
+
 function input(value: unknown, what: string): ApplianceInput {
   if (!isRecord(value)) return malformed(what);
-  const index = value.index;
-  if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) {
-    return malformed(`${what}.index`);
-  }
   return {
     txHash: hexString(value.txHash, `${what}.txHash`),
-    index,
+    index: outputIndex(value.index, `${what}.index`),
     own: boolean(value.own, `${what}.own`),
     lovelace: decimalOrNull(value.lovelace, `${what}.lovelace`),
     assets:
@@ -367,5 +371,8 @@ export function summarizeApplianceSummary(
       (line) => !line.startsWith('Collateral input ')
     )
   );
+  // Votes, certificates, proposals, withdrawals and required signers are not
+  // part of the appliance summary: always from the decoded bytes.
+  lines.push(...summarizeGovernance(insp));
   return lines;
 }
