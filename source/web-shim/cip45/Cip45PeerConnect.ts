@@ -15,6 +15,7 @@
  */
 
 import {
+  API_ERROR_CODES,
   Cip30Error,
   internalError,
   declinedError,
@@ -26,9 +27,28 @@ import {
   type Cip30ApprovalRequest,
   type Cip30Extension,
   type Cip30Method,
+  type Cip30PaginateError,
 } from '../cip30/Cip30Contract';
 import { createWebRtcTransport } from './PeerJsTransport';
-import { renderCip30ApprovalModal } from '../cip30/Cip30ApprovalModal';
+import { renderCip30ApprovalModal, resolveCip30Request } from '../cip30/Cip30ApprovalModal';
+
+/**
+ * CIP-30 pagination rejection: crosses the RPC boundary as `{ maxSize }`
+ * (not a `{kind, code, info}` error), exactly as the appliance reports it.
+ */
+export class Cip45PaginateRejection extends Error {
+  readonly maxSize: number;
+
+  constructor(maxSize: number) {
+    super(`Page size exceeds the maximum of ${maxSize}`);
+    this.name = 'PaginateError';
+    this.maxSize = maxSize;
+  }
+
+  toPayload(): Cip30PaginateError {
+    return { maxSize: this.maxSize };
+  }
+}
 
 export type Cip45Pairing = {
   /**
@@ -62,8 +82,12 @@ export type Cip45RpcRequest = {
 export type Cip45RpcResponse = {
   id: string | number | null;
   result?: unknown;
-  error?: { kind: string; code: number; info: string };
+  error?: { kind: string; code: number; info: string } | Cip30PaginateError;
 };
+
+function isPaginatePayload(error: Cip45RpcResponse['error']): error is Cip30PaginateError {
+  return error !== undefined && 'maxSize' in error;
+}
 
 export type Cip45Channel = {
   send: (data: string) => void;
@@ -389,8 +413,11 @@ export class Cip45PeerConnect {
   async handleIncoming(raw: string, send = true): Promise<Cip45RpcResponse> {
     const generation = this.generation;
     const pending = this.pending;
-    const respond = (id: string | number | null, error: Cip30Error | null, result?: unknown) =>
-      this.respondAndReturn(id, error, result, send ? generation : -1);
+    const respond = (
+      id: string | number | null,
+      error: Cip30Error | Cip45PaginateRejection | null,
+      result?: unknown
+    ) => this.respondAndReturn(id, error, result, send ? generation : -1);
     let frame: unknown;
     try {
       frame = JSON.parse(raw);
@@ -441,7 +468,14 @@ export class Cip45PeerConnect {
         const grant = await this.handleIncoming(JSON.stringify({
           id: crypto.randomUUID(), method: 'enable', params: { extensions: [{ cip: 95 }] },
         }), false);
-        if (grant.error) return respond(id, new Cip30Error(grant.error.kind as Cip30Error['kind'], grant.error.code, grant.error.info));
+        if (grant.error) {
+          return respond(
+            id,
+            isPaginatePayload(grant.error)
+              ? internalError('Unexpected pagination error from enable')
+              : new Cip30Error(grant.error.kind as Cip30Error['kind'], grant.error.code, grant.error.info)
+          );
+        }
         if (generation !== this.generation) throw internalError('Peer disconnected');
       }
       if (method === 'getExtensions') {
@@ -504,7 +538,7 @@ export class Cip45PeerConnect {
       return respond(id, null, result);
     } catch (err) {
       const cip30Error =
-        err instanceof Cip30Error
+        err instanceof Cip30Error || err instanceof Cip45PaginateRejection
           ? err
           : internalError(
               err instanceof Error ? err.message : 'CIP-45 dispatch failed'
@@ -517,7 +551,7 @@ export class Cip45PeerConnect {
 
   private respondAndReturn(
     id: string | number | null,
-    error: Cip30Error | null,
+    error: Cip30Error | Cip45PaginateRejection | null,
     result: unknown,
     generation: number
   ): Cip45RpcResponse {
@@ -555,11 +589,21 @@ export function createApplianceCip45PeerConnect(
     deps.fetchFn ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   const results = new Map<string, unknown>();
   let active: ReturnType<typeof renderCip30ApprovalModal> | undefined;
+  /** Appliance request ids this peer created that have no decision yet. */
+  const openRequests = new Set<string>();
+  /** Approvals run one at a time: each waits for the previous decision. */
+  let approvalQueue: Promise<unknown> = Promise.resolve();
+  /** Bumped on disconnect so queued approvals never create requests for a dead peer. */
+  let session = 0;
   const headersFor = (origin: string): Record<string, string> => ({
     'Content-Type': 'application/json',
     'X-Daedalus-Request': '1',
     'X-CIP30-DApp-Origin': origin,
   });
+  const rejectRequest = (id: string, reason: string) => {
+    openRequests.delete(id);
+    resolveCip30Request(id, { decision: 'rejected', reason }, fetchFn).catch(() => undefined);
+  };
 
   const peer = new Cip45PeerConnect(createWebRtcTransport(deps.peerOptions), {
     onRequest: async (request) => {
@@ -581,80 +625,133 @@ export function createApplianceCip45PeerConnect(
       >;
       if (!response.ok) {
         const err = (body.error as Record<string, unknown>) || body;
+        // CIP-30 pagination: the appliance answers 400 {maxSize}; relay it
+        // as-is so the dApp can re-page instead of seeing an APIError.
+        if (Number.isInteger(err.maxSize) && (err.maxSize as number) > 0) {
+          throw new Cip45PaginateRejection(err.maxSize as number);
+        }
+        // Structured CIP-30 errors are relayed verbatim; anything else (a
+        // non-JSON 5xx, a code-less body) is an appliance failure, never
+        // the dApp's InvalidRequest.
+        if (typeof err.code === 'number') {
+          throw new Cip30Error(
+            (err.kind as Cip30Error['kind']) || 'APIError',
+            err.code,
+            (err.info as string) || (body.message as string) || 'CIP-30 request failed'
+          );
+        }
         throw new Cip30Error(
-          (err.kind as Cip30Error['kind']) || 'APIError',
-          typeof err.code === 'number' ? err.code : -1,
+          'APIError',
+          API_ERROR_CODES.InternalError,
           (err.info as string) || (body.message as string) || 'CIP-30 request failed'
         );
       }
       return body.result;
     },
     onApprove: async (request) => {
-      const createdRes = await fetchFn('/api/cip30/requests', {
-        method: 'POST',
-        headers: headersFor(request.dAppOrigin),
-        credentials: 'same-origin',
-        body: JSON.stringify({
-          method: request.method,
-          dAppOrigin: request.dAppOrigin,
-          params: request.params,
-        }),
+      // Promise-chain queue: a second signing frame waits for the first
+      // decision instead of failing on the single-modal guard and leaving
+      // an orphaned pending request on the appliance.
+      const previous = approvalQueue;
+      let release: () => void = () => undefined;
+      approvalQueue = new Promise<void>((resolve) => {
+        release = resolve;
       });
-      if (!createdRes.ok) throw internalError('Could not create the approval request');
-      const createdRaw = (await createdRes.json().catch(() => ({}))) as Record<
-        string,
-        unknown
-      >;
-      const inner = (createdRaw.request as Record<string, unknown>) ?? createdRaw;
-      let created: Cip30ApprovalRequest;
+      const startedSession = session;
       try {
-        created = validateApprovalRequest({
-          ...inner,
-          peerLabel: request.peerLabel,
-          id: (inner.id as string) ?? (createdRaw.id as string) ?? '',
-        });
-      } catch {
-        throw internalError('Malformed approval request');
+        await previous.catch(() => undefined);
+        if (session !== startedSession) throw internalError('Peer disconnected');
+        return await approveViaAppliance(request);
+      } finally {
+        release();
       }
-      const handle = renderCip30ApprovalModal(created, { fetchFn });
-      active = handle;
-      const resolution = await handle.done;
-      if (active === handle) active = undefined;
-      if (resolution.decision !== 'approved') return false;
-      const detailRes = await fetchFn(
-        `/api/cip30/requests/${encodeURIComponent(created.id)}`,
-        {
-          method: 'GET',
-          headers: { 'X-Daedalus-Request': '1' },
-          credentials: 'same-origin',
-        }
-      );
-      // A failed detail fetch is a transport failure, never an approval:
-      // report it and let the RPC layer surface InternalError.
-      if (!detailRes.ok) throw internalError('Could not read the approval result');
-      const detail = (await detailRes.json().catch(() => ({}))) as Record<
-        string,
-        unknown
-      >;
-      if (detail.status === 'approved') {
-        results.set(String(request.id), detail.result);
-        return true;
-      }
-      if (detail.status === 'rejected') return false;
-      const error = detail.error as ReturnType<Cip30Error['toPayload']> | undefined;
-      if (error?.kind && typeof error.code === 'number') {
-        throw new Cip30Error(error.kind, error.code, error.info);
-      }
-      throw internalError('The wallet did not complete the request');
     },
     onDisconnect: () => {
-      // Session-scoped results die with the session.
+      // Session-scoped results die with the session, and so do the
+      // appliance requests this peer created: reject every one still
+      // pending so the main-SPA watcher cannot offer them for approval.
+      session += 1;
       active?.dispose();
       active = undefined;
       results.clear();
+      Array.from(openRequests).forEach((id) => rejectRequest(id, 'Peer disconnected'));
       deps.onDisconnect?.();
     },
   });
+
+  async function approveViaAppliance(request: Cip30ApprovalRequest): Promise<boolean> {
+    const createdRes = await fetchFn('/api/cip30/requests', {
+      method: 'POST',
+      headers: headersFor(request.dAppOrigin),
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        method: request.method,
+        dAppOrigin: request.dAppOrigin,
+        params: request.params,
+      }),
+    });
+    if (!createdRes.ok) throw internalError('Could not create the approval request');
+    const createdRaw = (await createdRes.json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
+    const inner = (createdRaw.request as Record<string, unknown>) ?? createdRaw;
+    let created: Cip30ApprovalRequest;
+    try {
+      created = validateApprovalRequest({
+        ...inner,
+        peerLabel: request.peerLabel,
+        id: (inner.id as string) ?? (createdRaw.id as string) ?? '',
+      });
+    } catch {
+      throw internalError('Malformed approval request');
+    }
+    openRequests.add(created.id);
+    let handle: ReturnType<typeof renderCip30ApprovalModal>;
+    try {
+      handle = renderCip30ApprovalModal(created, { fetchFn });
+    } catch (err) {
+      // The appliance request exists but nobody can decide it here:
+      // reject it so it does not linger pending for another surface.
+      rejectRequest(created.id, 'Approval could not be shown');
+      throw internalError(err instanceof Error ? err.message : 'Approval could not be shown');
+    }
+    active = handle;
+    const resolution = await handle.done;
+    if (active === handle) active = undefined;
+    // A disposed modal (peer gone) is rejected by onDisconnect; a real
+    // decision has already been posted by the modal itself.
+    if (resolution.decision !== 'rejected' || resolution.reason !== 'disposed') {
+      openRequests.delete(created.id);
+    }
+    if (resolution.decision !== 'approved') return false;
+    const detailRes = await fetchFn(
+      `/api/cip30/requests/${encodeURIComponent(created.id)}`,
+      {
+        method: 'GET',
+        headers: { 'X-Daedalus-Request': '1' },
+        credentials: 'same-origin',
+      }
+    );
+    // A failed detail fetch is a transport failure, never an approval:
+    // report it and let the RPC layer surface InternalError.
+    if (!detailRes.ok) throw internalError('Could not read the approval result');
+    const detail = (await detailRes.json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
+    if (detail.status === 'approved') {
+      results.set(String(request.id), detail.result);
+      return true;
+    }
+    if (detail.status === 'rejected') return false;
+    const error = detail.error as ReturnType<Cip30Error['toPayload']> | undefined;
+    if (error?.kind && typeof error.code === 'number') {
+      throw new Cip30Error(error.kind, error.code, error.info);
+    }
+    throw internalError('The wallet did not complete the request');
+  }
+
   return peer;
 }
 

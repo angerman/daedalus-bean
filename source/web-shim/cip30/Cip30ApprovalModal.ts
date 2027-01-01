@@ -31,11 +31,29 @@ import {
   summarizeInspectedTx,
   type InspectedTx,
 } from './Cip95Contract';
+import {
+  applianceSummaryMismatches,
+  parseApplianceSummary,
+  summarizeApplianceSummary,
+} from './Cip30ApplianceSummary';
 
 export const CIP30_APPROVAL_MODAL_ID = 'bean-cip30-approval-modal';
+/** Approval deadline when the appliance request carries no `expiresAt`. */
 export const CIP30_APPROVAL_TIMEOUT_MS = 180000;
-/** Backstop while the signed approval posts (signing itself has no deadline). */
+/**
+ * Backstop for the sign-and-post leg when the request carries no
+ * `expiresAt`. With `expiresAt` the appliance expiry is the only deadline
+ * once signing has started (hardware confirmations can be slow).
+ */
 export const CIP30_APPROVAL_SIGNING_TIMEOUT_MS = 60000;
+
+/** Milliseconds until the appliance expires the request; null when unknown. */
+export function approvalExpiryDelayMs(expiresAt: unknown, now = Date.now()): number | null {
+  if (typeof expiresAt !== 'string') return null;
+  const at = Date.parse(expiresAt);
+  if (!Number.isFinite(at)) return null;
+  return Math.max(0, at - now);
+}
 export const CIP30_PENDING_ENDPOINT = '/api/cip30/pending';
 
 /** Request ids with a modal currently on screen (watcher/CIP-45 dedupe). */
@@ -235,7 +253,10 @@ export function renderCip30ApprovalModal(
   }
   const fetchFn = deps.fetchFn ?? defaultFetch();
   const signer = deps.signer ?? defaultCip30Signer;
-  const timeoutMs = deps.timeoutMs ?? CIP30_APPROVAL_TIMEOUT_MS;
+  // The appliance expiry is authoritative: a modal that outlives it would
+  // let the operator approve a request the appliance has already dropped.
+  const timeoutMs =
+    deps.timeoutMs ?? approvalExpiryDelayMs(request.expiresAt) ?? CIP30_APPROVAL_TIMEOUT_MS;
   const summary = summaryFromRequest(request);
   const badge = networkBadge(request.network ?? summary.network);
   // summaryFromRequest lets the request network win; compare against the
@@ -270,6 +291,48 @@ export function renderCip30ApprovalModal(
     } catch (err) {
       decodeError = err instanceof Error ? err.message : 'Could not decode the transaction.';
     }
+  }
+
+  // Build the transaction description and collect every reason approval
+  // must stay disabled: the appliance summary disagreeing with the bytes,
+  // a malformed summary, or an is_valid=false transaction (the outputs
+  // shown would not happen; the collateral would be taken instead).
+  const txLines: string[] = [];
+  const blockers: string[] = [];
+  if (inspected) {
+    let applianceLines: string[] | null = null;
+    try {
+      const appliance = parseApplianceSummary(request.summary);
+      if (appliance) {
+        const mismatches = applianceSummaryMismatches(appliance, inspected, badge.networkId);
+        if (mismatches.length > 0) {
+          blockers.push(
+            `the appliance summary disagrees with the transaction bytes (${mismatches.join(', ')})`
+          );
+        } else {
+          applianceLines = summarizeApplianceSummary(appliance, inspected);
+        }
+      }
+    } catch (err) {
+      blockers.push(err instanceof Error ? err.message : 'Malformed appliance summary');
+    }
+    if (applianceLines) {
+      txLines.push(...applianceLines);
+    } else {
+      // Shim-only decode: outputs, fee, collateral, mint and is_valid from
+      // the exact bytes; ownership and the wallet delta are unknown.
+      txLines.push(...summarizeInspectedTx(inspected));
+      txLines.push('Wallet balance change is unknown until inputs and change are resolved.');
+    }
+    if (!inspected.isValid) {
+      blockers.push('the transaction is marked is_valid=false and would forfeit its collateral');
+    }
+  }
+  let blockedReason: string | null = null;
+  if (decodeError) {
+    blockedReason = `the transaction bytes could not be decoded (${decodeError})`;
+  } else if (blockers.length > 0) {
+    blockedReason = blockers.join('; ');
   }
 
   let settled = false;
@@ -345,9 +408,9 @@ export function renderCip30ApprovalModal(
     'word-break:break-word;';
   const lines: string[] = [];
   if (inspected) {
-    // The decoded bytes are authoritative: outputs, fee, governance.
-    summarizeInspectedTx(inspected).forEach((line) => lines.push(line));
-    lines.push('Wallet balance change is unknown until inputs and change are resolved.');
+    // The decoded bytes are authoritative: outputs, fee, collateral, mint,
+    // governance; the appliance summary adds ownership and the delta.
+    lines.push(...txLines);
     const claims = summarizeTx(summary);
     if (claims.length) lines.push('Unverified dApp claims', ...claims);
     if (hasGovernanceContent(inspected)) {
@@ -362,6 +425,8 @@ export function renderCip30ApprovalModal(
       `WARNING: the transaction bytes could not be decoded (${decodeError}). ` +
         'Approval is disabled — ask the dApp for a valid transaction.'
     );
+  } else if (blockedReason) {
+    lines.push(`WARNING: ${blockedReason}. Approval is disabled.`);
   }
   if (request.method === 'signData' || request.method === 'cip95.signData') {
     const params = request.params as { addr?: string; payloadHex?: string };
@@ -461,7 +526,7 @@ export function renderCip30ApprovalModal(
   approveButton.style.borderColor = '#3d6bff';
 
   const setButtonsEnabled = (enabled: boolean) => {
-    approveButton.disabled = !enabled || Boolean(decodeError);
+    approveButton.disabled = !enabled || blockedReason !== null;
     rejectButton.disabled = !enabled;
   };
 
@@ -496,23 +561,25 @@ export function renderCip30ApprovalModal(
 
   const approve = async (): Promise<void> => {
     if (settled || signing || posting) return;
-    if (decodeError) {
-      // Undecodable bytes can never be approved, programmatically or by click.
-      setStatus(
-        'Approval is disabled: the transaction bytes could not be decoded.',
-        true
-      );
+    if (blockedReason !== null) {
+      // A blocked request can never be approved, programmatically or by click.
+      setStatus(`Approval is disabled: ${blockedReason}.`, true);
       return;
     }
     setButtonsEnabled(false);
     signing = true;
     setStatus('Signing…', false);
-    // The approval countdown stops once signing starts; a shorter backstop
-    // covers the sign-and-post leg instead.
+    // The approval countdown stops once signing starts. From here only the
+    // appliance expiry ends the request; without one a fixed backstop
+    // covers the sign-and-post leg.
     if (timer !== undefined) window.clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      reject('Signing timed out').catch(() => undefined);
-    }, CIP30_APPROVAL_SIGNING_TIMEOUT_MS);
+    const expiryMs = deps.timeoutMs === undefined ? approvalExpiryDelayMs(request.expiresAt) : null;
+    timer = window.setTimeout(
+      () => {
+        reject(expiryMs !== null ? 'Approval expired' : 'Signing timed out').catch(() => undefined);
+      },
+      expiryMs !== null ? expiryMs : CIP30_APPROVAL_SIGNING_TIMEOUT_MS
+    );
     let witness: unknown;
     try {
       witness = await signer(request);
@@ -568,9 +635,9 @@ export function renderCip30ApprovalModal(
     }
   };
 
-  if (decodeError) {
+  if (blockedReason !== null) {
     approveButton.disabled = true;
-    approveButton.title = 'Disabled: the transaction bytes could not be decoded';
+    approveButton.title = `Disabled: ${blockedReason}`;
   }
 
   actions.appendChild(rejectButton);
