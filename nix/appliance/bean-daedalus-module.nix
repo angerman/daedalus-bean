@@ -392,6 +392,17 @@ in
       description = "cardano-bean unit bean-wallet wants=/after= (wants, NOT requires: node restarts must surface the reconnect overlay, not restart the wallet).";
     };
 
+    nodeRequired = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether bean-wallet.service orders on and pulls in nodeServiceName
+        at boot. Set to false for light-kalxas images, which boot no local
+        node: a Wants= on a unit that will never run used to queue a start
+        job for the mainnet node on every boot (P1-4).
+      '';
+    };
+
     memoryHigh = lib.mkOption {
       type = lib.types.str;
       default = "384M";
@@ -461,10 +472,10 @@ in
     systemd.services.bean-wallet = {
       description = "Cardano Bean Wallet (/v2 + Daedalus Web Bridge)";
       documentation = [ "file:${./README.md}" ];
-      after = [ cfg.nodeServiceName ];
+      after = lib.optional cfg.nodeRequired cfg.nodeServiceName;
       # wants, NOT requires: a cardano-bean restart/rebuild must NOT bounce
       # bean-wallet; the SPA shows its reconnect overlay instead.
-      wants = [ cfg.nodeServiceName ];
+      wants = lib.optional cfg.nodeRequired cfg.nodeServiceName;
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {

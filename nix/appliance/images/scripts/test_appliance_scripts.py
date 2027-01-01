@@ -334,6 +334,31 @@ class OtaVerifyTest(unittest.TestCase):
             ota.settle_boot(False, state, prev, "systemctl reboot")
             run.assert_not_called()
 
+    def test_failed_stage_persists_stage_failed_even_when_rollback_select_fails(self):
+        """P0-3 defect 2: a failing switch-to-configuration must never leave 'staged'."""
+        manifest = make_manifest()
+        raw, sig = signed(manifest)
+        status = ota.build_status(raw, sig, [PUB], current_version="1.0.0",
+                                  available_ram_mb=8192, now=NOW)
+        previous = "/nix/store/" + "b" * 32 + "-nixos-previous"
+
+        def failing_run(cmd, **kw):
+            if cmd[-1] == "boot":  # both candidate and rollback re-select fail
+                raise ota.subprocess.CalledProcessError(1, cmd)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ota, "_read_current_system", return_value=previous), \
+                patch.object(ota, "_check_system"), \
+                patch.object(ota.subprocess, "check_output", return_value=manifest["sha256"]), \
+                patch.object(ota.subprocess, "run", side_effect=failing_run):
+            state, prev = f"{tmp}/state", f"{tmp}/previous"
+            with self.assertRaises(ota.subprocess.CalledProcessError):
+                ota.apply_update(status, raw, state_path=state, previous_generation_path=prev)
+            self.assertEqual(json.loads(Path(state).read_text())["status"], "stage-failed")
+            # Not wedged: the next apply is not refused as "already staged".
+            with self.assertRaises(ota.subprocess.CalledProcessError):
+                ota.apply_update(status, raw, state_path=state, previous_generation_path=prev)
+
     def test_healthy_generation_disarms_rollback(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(ota, "_read_current_system", return_value="candidate"), \

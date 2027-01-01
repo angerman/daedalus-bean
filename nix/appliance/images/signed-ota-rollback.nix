@@ -37,6 +37,7 @@ let
     "--state-file /var/lib/daedalus-ota/boot-counter.json"
     "--previous-generation-file /var/lib/daedalus-ota/previous-generation"
     "--tries-left ${toString cfg.bootTriesLeft}"
+    "--reboot-command ${lib.escapeShellArg cfg.rebootCommand}"
   ]);
 
   # Pinned direct helper exec'd ONLY by daedalus-appliance-helper.service
@@ -56,7 +57,8 @@ let
          ${lib.optionalString cfg.nodeRequired "--node-unit ${lib.escapeShellArg cfg.nodeServiceName}"} \
          --health-ca-file ${lib.escapeShellArg cfg.healthCaFile} \
          --health-url ${lib.escapeShellArg cfg.healthUrl} \
-         --health-timeout ${toString cfg.healthTimeoutSeconds}; then
+         --health-timeout ${toString cfg.healthTimeoutSeconds} \
+         --reboot-command ${lib.escapeShellArg cfg.rebootCommand}; then
       printf '{"status":"healthy","checkedAt":"%s"}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state_dir/boot-health.json.tmp"
       mv "$state_dir/boot-health.json.tmp" "$state_dir/boot-health.json"
@@ -151,6 +153,16 @@ in
       description = "Boot-counter tries armed for a newly staged generation.";
     };
 
+    rebootCommand = lib.mkOption {
+      type = lib.types.str;
+      default = "systemctl reboot";
+      description = ''
+        Command run after a generation was staged (--apply) and when the
+        boot healthcheck rolls back. Override to defer the reboot, e.g.
+        to a maintenance window; the VM test points it at a marker file.
+      '';
+    };
+
     statusFile = lib.mkOption {
       type = lib.types.str;
       default = "/run/daedalus-ota/status.json";
@@ -210,6 +222,16 @@ in
     # POST /api/appliance/update/apply (X-Daedalus-Request: 1) runs:
     #   daedalus-ota.py --apply --confirm ... (see README)
     # The unit exists so the command is pinned, reviewable and logged.
+    # Both the apply unit and the boot healthcheck run
+    # `<generation>/bin/switch-to-configuration boot` (candidate, or the
+    # recorded previous generation on rollback). switch-to-configuration
+    # creates and chmods /run/nixos and takes /run/nixos/switch-to-
+    # configuration.lock BEFORE installing the bootloader; systemd 258
+    # ProtectSystem=strict leaves /run read-only, so without this the
+    # generation never became the boot default (P0-3). The directory is
+    # created by tmpfiles so the ReadWritePaths bind has a target.
+    systemd.tmpfiles.rules = [ "d /run/nixos 0755 root root -" ];
+
     systemd.services.daedalus-ota-apply = {
       description = "Daedalus OTA apply (only via explicit operator confirmation)";
       path = [ config.nix.package pkgs.systemd ];
@@ -227,7 +249,7 @@ in
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
-        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" "/nix/var/nix" "/boot" ];
+        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" "/nix/var/nix" "/boot" "/run/nixos" ];
       };
     };
 
@@ -250,7 +272,7 @@ in
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
-        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" "/nix/var/nix" "/boot" ];
+        ReadWritePaths = [ "/run/daedalus-ota" "/var/lib/daedalus-ota" "/nix/var/nix" "/boot" "/run/nixos" ];
       };
     };
 

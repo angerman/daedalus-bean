@@ -23,6 +23,9 @@ let
     mkdir -p $out/share/daedalus-web
     touch $out/share/daedalus-web/index.html
   '';
+  dummyCardanoBeanPackage = nixpkgs.runCommand "cardano-bean-dummy" { } ''
+    mkdir -p $out/bin && touch $out/bin/cardano-bean
+  '';
 
   images = import ./default.nix {
     nixpkgs = nixpkgsFlake;
@@ -93,6 +96,14 @@ let
       (c.fileSystems."/var/lib/bean-wallet".device == "/var/lib/daedalus-data/bean-wallet")
       (c.fileSystems."/var/lib/caddy".device == "/var/lib/daedalus-data/caddy")
       (builtins.hasAttr "daedalus-data-dirs" c.systemd.services)
+      # N-1: PrivateTmp would add an implicit After=systemd-tmpfiles-setup
+      # (itself After=local-fs.target) -> ordering cycle with Before=local-fs.
+      (!(c.systemd.services.daedalus-data-dirs.serviceConfig ? PrivateTmp))
+      (c.systemd.services.daedalus-data-dirs.before == [ "local-fs.target" ])
+      # P0-3: switch-to-configuration boot needs /run/nixos writable.
+      (lib.elem "/run/nixos" c.systemd.services.daedalus-ota-apply.serviceConfig.ReadWritePaths)
+      (lib.elem "/run/nixos" c.systemd.services.daedalus-boot-healthcheck.serviceConfig.ReadWritePaths)
+      (lib.elem "d /run/nixos 0755 root root -" c.systemd.tmpfiles.rules)
       # Dropkey runs only on the mounted firmware partition (P1-2).
       (c.systemd.services.daedalus-dropkey-ssh.unitConfig.RequiresMountsFor == "/boot/firmware")
       (builtins.hasAttr "/boot/firmware" c.fileSystems)
@@ -101,6 +112,10 @@ let
       (has "bind 127.0.0.1" c.services.caddy.virtualHosts."https://localhost:8443".extraConfig)
       # OTA healthcheck requires the node unit on these full-node images (P1-4).
       (c.services.bean-daedalus-ota.nodeRequired == true)
+      (c.systemd.services.bean-wallet.wants == [ "cardano-bean-mainnet.service" ])
+      # P1-1: only the ROCK Pi 4B carries mainline U-Boot in the image.
+      ((board == "rockpi4b") == (has "idbloader.img" c.sdImage.postBuildCommands))
+      (board != "rockpi4b" || c.sdImage.firmwarePartitionOffset == 16)
       # zram + compressed sdImage.
       (c.services.zram-generator.enable == true)
       (c.sdImage.compressImage == true)
@@ -116,9 +131,47 @@ let
   # Stage 2 Part 1 integration layer (appliance-integration-test.nix):
   # helper-daemon wiring, bean-wallet flags, Caddy routes, cert finalize.
   # Its VM `test` attr is Linux-execution-only and not forced here.
-  integration = import ./appliance-integration-test.nix;
+  integration = import ./appliance-integration-test.nix { };
+
+  # P1-4 composed light-kalxas image (rock5b + multi-network module, as
+  # the README documents): the active wallet served by bean-daedalus-module
+  # must neither order on nor pull in the local mainnet node, and the OTA
+  # healthcheck must not require it.
+  lightImages = import ./default.nix {
+    nixpkgs = nixpkgsFlake;
+    inherit lib;
+    extraModules = [
+      ../multi-network-module.nix
+      {
+        services.bean-daedalus = {
+          beanWalletPackage = dummyBeanWalletPackage;
+          daedalusWebPackage = dummyDaedalusWebPackage;
+        };
+        services.beanDaedalus.multiNetwork = {
+          enable = true;
+          beanWalletPackage = dummyBeanWalletPackage;
+          cardanoBeanPackage = dummyCardanoBeanPackage;
+          enabledNetworks = [ "mainnet" "preprod" ];
+          activeNetwork = "mainnet";
+          defaultMode = "light-kalxas";
+        };
+      }
+    ];
+  };
+  lightChecks =
+    let c = lightImages.rock5b.config; in
+    [
+      (lib.all (a: a.assertion) c.assertions)
+      (c.services.bean-daedalus.nodeRequired == false)
+      (c.systemd.services.bean-wallet.wants == [ ])
+      (c.systemd.services.bean-wallet.after == [ ])
+      (c.services.bean-daedalus-ota.nodeRequired == false)
+      (!(lib.elem "cardano-bean-mainnet.service" c.systemd.services.daedalus-boot-healthcheck.after))
+      (c.systemd.services.cardano-bean-mainnet.wantedBy == [ ])
+    ];
 in
 assert lib.all (x: x) (lib.mapAttrsToList checkBoard (lib.removeAttrs images [ "default" ]));
+assert lib.all (x: x) lightChecks;
 assert lib.all (x: x) (lib.attrValues integration.eval);
 {
   rockpi4b = true;
