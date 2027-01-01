@@ -12,17 +12,22 @@
 # wins. The image never writes SPI. Which of the two paths a given board
 # takes can only be verified on physical hardware (see images/README.md).
 { lib, pkgs, ... }:
+let
+  # BL31 for the RK3399 without Rockchip's closed HDCP blob: a wallet
+  # appliance has no use for HDCP, and the blob-free build is plain BSD-3,
+  # so the image needs no unfree allowance at all.
+  # `platformCanUseHDCPBlob = false` makes nixpkgs delete hdcp.bin before the
+  # build, which also drops `unfreeRedistributable` from meta.license.
+  armTrustedFirmwareRK3399Free =
+    pkgs.armTrustedFirmwareRK3399.override { platformCanUseHDCPBlob = false; };
+  ubootRockPi4Free = pkgs.ubootRockPi4.overrideAttrs (_: {
+    BL31 = "${armTrustedFirmwareRK3399Free}/bl31.elf";
+  });
+in
 {
   imports = [ ./common-appliance-image.nix ];
 
   boot.loader.generic-extlinux-compatible.enable = lib.mkDefault true;
-
-  # nixpkgs marks arm-trusted-firmware-rk3399 (BL31 inside u-boot.itb)
-  # `bsd3 unfreeRedistributable` because of the Rockchip HDCP blob it
-  # bundles; allow exactly that package. cache.nixos.org does not carry
-  # unfree outputs, so the image build compiles U-Boot + TF-A once.
-  nixpkgs.config.allowUnfreePredicate = pkg:
-    builtins.elem (lib.getName pkg) [ "arm-trusted-firmware-rk3399" ];
 
   services.bean-daedalus-image = {
     board = "rockpi4b";
@@ -40,8 +45,8 @@
     # u-boot.itb lives at 8 MiB; the first partition must start after it.
     firmwarePartitionOffset = 16;
     postBuildCommands = ''
-      dd if=${pkgs.ubootRockPi4}/idbloader.img of=$img conv=fsync,notrunc bs=512 seek=64
-      dd if=${pkgs.ubootRockPi4}/u-boot.itb of=$img conv=fsync,notrunc bs=512 seek=16384
+      dd if=${ubootRockPi4Free}/idbloader.img of=$img conv=fsync,notrunc bs=512 seek=64
+      dd if=${ubootRockPi4Free}/u-boot.itb of=$img conv=fsync,notrunc bs=512 seek=16384
     '';
   };
 }

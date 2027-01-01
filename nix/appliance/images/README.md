@@ -109,9 +109,10 @@ a regression guard that fails the suite if such a bypass is ever added.
 ## ROCK Pi 4B boot firmware
 
 The RK3399 BootROM looks for a loader in SPI NOR first, then eMMC, then
-SD. The image writes mainline U-Boot (`pkgs.ubootRockPi4`, TF-A BL31 —
-nixpkgs marks `arm-trusted-firmware-rk3399` unfree-redistributable for
-its HDCP blob, and `rockpi4b.nix` allows exactly that package) into the
+SD. The image writes mainline U-Boot (`pkgs.ubootRockPi4` with TF-A BL31
+built via `armTrustedFirmwareRK3399.override { platformCanUseHDCPBlob = false; }`,
+which drops the closed Rockchip HDCP blob so the firmware is plain BSD-3
+and needs no unfree allowance) into the
 SD card's first 16 MiB, so a board with an EMPTY or erased SPI flash
 boots this image with no other preparation. A board whose SPI flash
 holds a vendor U-Boot boots that loader instead; it must be
