@@ -14,7 +14,10 @@
  * only, no inline scripts or handlers (addEventListener throughout).
  */
 
-import { WebHardwareWalletBridge } from '../hw/WebHardwareWalletBridge';
+import {
+  hardwareTransportKind,
+  signCip30TransactionWithHardwareWallet,
+} from '../hw/HardwareCip30Signer';
 import {
   networkBadge,
   summarizeTx,
@@ -146,24 +149,27 @@ export async function resolveCip30Request(
 }
 
 /**
- * Default signer: hardware payloads in the appliance request go through
- * WebHardwareWalletBridge; anything else resolves with no witness and the
- * appliance completes signing server-side (testnet vault transports).
+ * Default signer: for the appliance's `ledger` / `trezor` transports the
+ * device request is derived from the displayed `txHex` (hw/HardwareCip30Signer)
+ * and the witness set is returned as CBOR hex, the only shape the appliance
+ * accepts for device transports. Client-supplied `ledgerRequest`,
+ * `trezorRequest` and `params.signingTransport` are ignored: the device must
+ * sign exactly the bytes the operator approved. Anything else resolves with
+ * no witness and the appliance completes signing server-side (vault).
  */
 export const defaultCip30Signer: Cip30Signer = async (request) => {
-  const params = (request.params || {}) as Record<string, unknown>;
   if (request.method !== 'signTx') return {};
-  if (params.ledgerRequest) {
-    return WebHardwareWalletBridge.signTransactionLedger(
-      params.ledgerRequest as Parameters<
-        typeof WebHardwareWalletBridge.signTransactionLedger
-      >[0]
-    );
-  }
-  if (params.trezorRequest) {
-    return WebHardwareWalletBridge.signTransactionTrezor(params.trezorRequest);
-  }
-  return {};
+  const kind = hardwareTransportKind(request.signingTransport);
+  if (!kind) return {};
+  const params = (request.params || {}) as Record<string, unknown>;
+  return signCip30TransactionWithHardwareWallet({
+    kind,
+    txHex: params.txHex,
+    partialSign: params.partialSign === true,
+    network: request.network,
+    walletId: params.walletId,
+    dAppOrigin: request.dAppOrigin,
+  });
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(

@@ -836,3 +836,356 @@ describe('webIpcRouter forwarding', () => {
 });
 
 
+
+// ---------------------------------------------------------------------------
+// P1-8 / P1-9 regressions: installed SDK compatibility, CIP-5 prefixes,
+// bundled Trezor Connect core.
+// ---------------------------------------------------------------------------
+
+import Ada from '@cardano-foundation/ledgerjs-hw-app-cardano';
+import * as fs from 'fs';
+import * as path from 'path';
+import {
+  ScriptedHidDevice,
+  cardanoAppResponder,
+  fakeSignatureFor,
+} from './support/ScriptedLedgerDevice';
+import {
+  TREZOR_CONNECT_STUB_PATTERN,
+  applyTrezorConnectReplacement,
+  rewriteTrezorConnectResource,
+} from '../hw/trezorConnectResolution';
+
+const HARDENED = 0x80000000;
+
+describe('installed @cardano-foundation Ada class over WebLedgerTransport (P1-8)', () => {
+  it('Ada.getVersion() works with the unbound `send` the SDK uses', async () => {
+    const device = new ScriptedHidDevice(
+      cardanoAppResponder({ txHash: new Uint8Array(32), sign: fakeSignatureFor })
+    );
+    const transport = new bridge.WebLedgerTransport(device, 'webhid', 2000);
+    await transport.open();
+    // The SDK calls `wrapConvertDeviceStatusError(this.transport.send)(...)`,
+    // i.e. `send` detached from the instance, and strips the status word itself.
+    const ada = new Ada(transport as never);
+    const { version, compatibility } = await ada.getVersion();
+    expect(version).toEqual({
+      major: 7,
+      minor: 1,
+      patch: 4,
+      flags: { isDebug: false, isAppXS: false },
+    });
+    expect(compatibility.isCompatible).toBe(true);
+    expect(compatibility.supportsConway).toBe(true);
+  });
+
+  it('`send` returns payload plus status word; `exchange` strips and checks it', async () => {
+    const device = new ScriptedHidDevice(
+      cardanoAppResponder({ txHash: new Uint8Array(32), sign: fakeSignatureFor })
+    );
+    const transport = new bridge.WebLedgerTransport(device, 'webhid', 2000);
+    await transport.open();
+    const { send } = transport;
+    const raw = await send(0xd7, 0x00, 0, 0);
+    expect(Buffer.isBuffer(raw)).toBe(true);
+    expect(raw.toString('hex')).toBe('07010400' + '9000');
+    expect(hex(await transport.exchange(Uint8Array.of(0xd7, 0, 0, 0)))).toBe('07010400');
+    // A non-0x9000 status surfaces through `exchange`, and `send` throws the
+    // hw-transport `TransportStatusError` shape the SDK converts into its
+    // DeviceStatusError (unless the caller lists the status as acceptable).
+    const rejecting = new ScriptedHidDevice(() => Uint8Array.from([0x6e, 0x09]));
+    const t2 = new bridge.WebLedgerTransport(rejecting, 'webhid', 2000);
+    await t2.open();
+    await expect(t2.exchange(Uint8Array.of(0xd7, 0x21, 0x0a, 0))).rejects.toThrow(/SW=0x6e09/);
+    await expect(t2.send(0xd7, 0x21, 0x0a, 0)).rejects.toMatchObject({
+      name: 'TransportStatusError',
+      statusCode: 0x6e09,
+    });
+    expect(
+      (await t2.send(0xd7, 0x21, 0x0a, 0, new Uint8Array(0), [0x6e09])).toString('hex')
+    ).toBe('6e09');
+  });
+
+  it('Ada.signTransaction() completes against a scripted device and returns path witnesses', async () => {
+    const txHash = Uint8Array.from({ length: 32 }, (_, i) => i);
+    const device = new ScriptedHidDevice(cardanoAppResponder({ txHash, sign: fakeSignatureFor }));
+    const transport = new bridge.WebLedgerTransport(device, 'webhid', 2000);
+    await transport.open();
+    const ada = new Ada(transport as never);
+    const spendingPath = [1852 + HARDENED, 1815 + HARDENED, HARDENED, 0, 0];
+    const signed = await ada.signTransaction({
+      signingMode: 'ordinary_transaction' as never,
+      tx: {
+        network: { networkId: 1, protocolMagic: 764824073 },
+        inputs: [{ txHashHex: 'aa'.repeat(32), outputIndex: 0, path: spendingPath }],
+        outputs: [
+          {
+            destination: {
+              type: 'third_party' as never,
+              params: { addressHex: hex(ADDRESS_BYTES) },
+            },
+            amount: '1000000',
+          },
+        ],
+        fee: '170000',
+        ttl: '10',
+      },
+    });
+    expect(signed.txHashHex).toBe(hex(txHash));
+    expect(signed.witnesses).toEqual([
+      { path: spendingPath, witnessSignatureHex: hex(fakeSignatureFor(spendingPath)) },
+    ]);
+    const instructions = device.apdus.map((a) => a[1]);
+    expect(instructions[0]).toBe(0x00); // GET_VERSION compatibility check
+    expect(instructions.filter((ins) => ins === 0x21).length).toBeGreaterThan(3);
+  });
+
+  it('signTransactionLedgerRaw drives the real Ada class through the bridge', async () => {
+    const txHash = Uint8Array.from({ length: 32 }, () => 0x42);
+    const device = new ScriptedHidDevice(cardanoAppResponder({ txHash, sign: fakeSignatureFor }));
+    setNavigatorProp('hid', {
+      getDevices: jest.fn(async () => [device]),
+      requestDevice: jest.fn(async () => [device]),
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+    });
+    const spendingPath = [1852 + HARDENED, 1815 + HARDENED, HARDENED, 1, 3];
+    const signed = (await bridge.WebHardwareWalletBridge.signTransactionLedgerRaw({
+      signingMode: 'ordinary_transaction',
+      tx: {
+        network: { networkId: 0, protocolMagic: 1 },
+        inputs: [{ txHashHex: 'bb'.repeat(32), outputIndex: 2, path: spendingPath }],
+        outputs: [
+          {
+            destination: {
+              type: 'third_party',
+              params: { addressHex: '60' + 'cd'.repeat(28) },
+            },
+            amount: '2000000',
+          },
+        ],
+        fee: '180000',
+      },
+      options: { tagCborSets: true },
+    })) as { txHashHex: string; witnesses: unknown[] };
+    expect(signed.txHashHex).toBe(hex(txHash));
+    expect(signed.witnesses).toEqual([
+      { path: spendingPath, witnessSignatureHex: hex(fakeSignatureFor(spendingPath)) },
+    ]);
+  });
+});
+
+describe('CIP-5 bech32 prefixes for derived addresses (P1-9)', () => {
+  function deviceReturning(address: Uint8Array): ScriptedHidDevice {
+    return new ScriptedHidDevice((apdu) =>
+      apdu[1] === 0x11
+        ? Uint8Array.from([...address, 0x90, 0x00])
+        : apdu[1] === 0x00
+        ? Uint8Array.from([7, 1, 4, 0, 0x90, 0x00])
+        : Uint8Array.from([0x90, 0x00])
+    );
+  }
+
+  async function derive(address: Uint8Array, networkId: number, addressType: number) {
+    // Each call pairs a fresh fake device (the bridge caches the paired transport).
+    bridge.resetHardwareWalletBridgeState();
+    const device = deviceReturning(address);
+    setNavigatorProp('hid', {
+      getDevices: jest.fn(async () => [device]),
+      requestDevice: jest.fn(async () => [device]),
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+    });
+    return bridge.WebHardwareWalletBridge.deriveAddress({
+      ...DERIVE_REQUEST,
+      networkId,
+      protocolMagic: networkId === 1 ? 764824073 : 1,
+      addressType,
+      stakingPathStr: addressType === 0 ? "1852'/1815'/0'/2/0" : undefined,
+    });
+  }
+
+  const payment = Array.from({ length: 28 }, (_, i) => (i * 3 + 1) & 0xff);
+  const stake = Array.from({ length: 28 }, (_, i) => (i * 5 + 2) & 0xff);
+
+  it('uses addr_test for testnet base and enterprise addresses', async () => {
+    const base = Uint8Array.from([0x00, ...payment, ...stake]);
+    expect(await derive(base, 0, 0)).toBe(bech32.encode('addr_test', bech32.toWords(base), 150));
+    expect(await derive(base, 0, 0)).toMatch(/^addr_test1/);
+    const enterprise = Uint8Array.from([0x60, ...payment]);
+    expect(await derive(enterprise, 0, 6)).toMatch(/^addr_test1/);
+  });
+
+  it('uses stake_test / stake for reward addresses and addr for mainnet', async () => {
+    const rewardTestnet = Uint8Array.from([0xe0, ...stake]);
+    expect(await derive(rewardTestnet, 0, 14)).toBe(
+      bech32.encode('stake_test', bech32.toWords(rewardTestnet), 150)
+    );
+    const rewardMainnet = Uint8Array.from([0xe1, ...stake]);
+    expect(await derive(rewardMainnet, 1, 14)).toMatch(/^stake1/);
+    const baseMainnet = Uint8Array.from([0x01, ...payment, ...stake]);
+    expect(await derive(baseMainnet, 1, 0)).toBe(
+      bech32.encode('addr', bech32.toWords(baseMainnet), 150)
+    );
+  });
+});
+
+describe('bundled Trezor Connect core (P1-9)', () => {
+  const manifest = { appName: 'Daedalus', email: 'support@iohk.io', appUrl: 'https://x' };
+
+  it('webpack resolution rewrites only the Method_InvalidPackage stub to the core entry', () => {
+    const webpackEnhancedResolve = path.resolve(
+      __dirname,
+      '../../../node_modules/webpack/node_modules/enhanced-resolve'
+    );
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const enhancedResolve = require(webpackEnhancedResolve);
+    const resolveForWeb = enhancedResolve.create.sync({
+      extensions: ['.js'],
+      aliasFields: ['browser'],
+      mainFields: ['browser', 'module', 'main'],
+      conditionNames: ['browser', 'require', 'module', 'node'],
+    });
+    const stub: string = resolveForWeb(path.resolve(__dirname, '../hw'), '@trezor/connect');
+    expect(stub).toMatch(/@trezor[\\/]connect[\\/]lib[\\/]index-browser\.js$/);
+    expect(TREZOR_CONNECT_STUB_PATTERN.test(stub)).toBe(true);
+    const core = rewriteTrezorConnectResource(stub)!;
+    expect(core).toMatch(/@trezor[\\/]connect[\\/]lib[\\/]index\.js$/);
+    // The rewritten file is the real core entry (its init validates the
+    // manifest), not the stub whose methods throw Method_InvalidPackage.
+    const coreSource = fs.readFileSync(core, 'utf8');
+    expect(coreSource).toMatch(/Init_ManifestMissing/);
+    expect(coreSource).not.toMatch(/Method_InvalidPackage/);
+    expect(fs.readFileSync(stub, 'utf8')).toMatch(/Method_InvalidPackage/);
+    // Everything else the package maps through `browser` stays mapped.
+    expect(rewriteTrezorConnectResource(stub.replace('index-browser.js', 'utils/assets-browser.js'))).toBeNull();
+    expect(rewriteTrezorConnectResource('/x/@trezor/connect/lib/index.js')).toBeNull();
+    const result = { createData: { resource: stub } };
+    applyTrezorConnectReplacement(result);
+    expect(result.createData.resource).toBe(core);
+    const untouched = { request: '@trezor/connect' };
+    applyTrezorConnectReplacement(untouched);
+    expect(untouched).toEqual({ request: '@trezor/connect' });
+  });
+
+  it('webpack.web.config.js wires the replacement plugin', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const config = require('../../renderer/webpack.web.config.js');
+    const plugin = (config.plugins as Array<Record<string, unknown>>).find(
+      (p) =>
+        p.constructor.name === 'NormalModuleReplacementPlugin' &&
+        String(p.resourceRegExp) === String(TREZOR_CONNECT_STUB_PATTERN)
+    );
+    expect(plugin).toBeDefined();
+    // Behavioural check (module identity differs after jest.resetModules()).
+    const rewrite = plugin!.newResource as (result: { createData: { resource: string } }) => void;
+    const result = { createData: { resource: '/repo/node_modules/@trezor/connect/lib/index-browser.js' } };
+    rewrite(result);
+    expect(result.createData.resource).toBe('/repo/node_modules/@trezor/connect/lib/index.js');
+  });
+
+  it('the stub throws Method_InvalidPackage while the bundled core reaches TrezorConnect.init / cardanoSignTransaction', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const stub = require('@trezor/connect/lib/index-browser.js').default;
+    let stubError: { code?: string } | undefined;
+    try {
+      await stub.init({ manifest });
+    } catch (e) {
+      stubError = e as { code?: string };
+    }
+    expect(stubError?.code).toBe('Method_InvalidPackage');
+
+    const coreCalls: Array<{ type: string; id?: number; payload?: Record<string, unknown> }> = [];
+    let emit: ((message: unknown) => void) | undefined;
+    const fakeCore = {
+      handleMessage: (message: { type: string; id?: number; payload?: Record<string, unknown> }) => {
+        coreCalls.push(message);
+        if (message.type === 'iframe-call') {
+          emit?.({
+            event: 'RESPONSE_EVENT',
+            type: 'RESPONSE_EVENT',
+            id: message.id,
+            success: true,
+            payload: { hash: 'ff'.repeat(32), witnesses: [], echoed: message.payload },
+          });
+        }
+      },
+      dispose: () => undefined,
+    };
+    let coreValue: typeof fakeCore | undefined;
+    let initSettings: Record<string, unknown> | undefined;
+    let TrezorConnect: typeof import('../hw/trezorConnectCore').default | undefined;
+    // Earlier tests leave `@trezor/connect` mocked to throw; use the real entry here.
+    jest.dontMock('@trezor/connect');
+    jest.isolateModules(() => {
+      jest.doMock('@trezor/connect/lib/core', () => ({
+        initCoreState: () => ({
+          get: () => coreValue,
+          getPending: () => undefined,
+          getOrInit: async (settings: Record<string, unknown>, onCoreEvent: (m: unknown) => void) => {
+            initSettings = settings;
+            emit = onCoreEvent;
+            coreValue = fakeCore;
+            return fakeCore;
+          },
+          dispose: () => {
+            coreValue = undefined;
+          },
+        }),
+      }));
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      TrezorConnect = require('../hw/trezorConnectCore').default;
+    });
+    await TrezorConnect!.init({
+      manifest,
+      popup: false,
+      transports: [...bridge.TREZOR_CONNECT_TRANSPORTS],
+    } as never);
+    expect(initSettings?.transports).toEqual(['BridgeTransport', 'WebUsbTransport']);
+    expect(initSettings?.popup).toBe(false);
+    const result = (await TrezorConnect!.cardanoSignTransaction({
+      inputs: [],
+      outputs: [],
+      fee: '1',
+      protocolMagic: 1,
+      networkId: 0,
+      signingMode: 0,
+    } as never)) as { success: boolean; payload: Record<string, unknown> };
+    expect(result.success).toBe(true);
+    expect(result.payload.hash).toBe('ff'.repeat(32));
+    expect(coreCalls[0]).toMatchObject({
+      type: 'iframe-call',
+      payload: { method: 'cardanoSignTransaction', fee: '1', signingMode: 0 },
+    });
+  });
+
+  it('initTrezor passes the in-page core transports and no popup', async () => {
+    const trezor = makeTrezorConnectMock();
+    (window as Window & { TrezorConnect?: unknown }).TrezorConnect = trezor;
+    await bridge.WebHardwareWalletBridge.initTrezor();
+    expect(trezor.init).toHaveBeenCalledWith(
+      expect.objectContaining({
+        popup: false,
+        transports: ['BridgeTransport', 'WebUsbTransport'],
+        manifest: expect.objectContaining({ appName: 'Daedalus' }),
+      })
+    );
+  });
+
+  it('signTransactionTrezor keeps the Connect error code on failure', async () => {
+    const trezor = makeTrezorConnectMock();
+    trezor.cardanoSignTransaction = jest.fn(async () => ({
+      success: false,
+      payload: { error: 'Cancelled', code: 'Failure_ActionCancelled' },
+    })) as never;
+    (window as Window & { TrezorConnect?: unknown }).TrezorConnect = trezor;
+    let error: { code?: string; message?: string } | undefined;
+    try {
+      await bridge.WebHardwareWalletBridge.signTransactionTrezor({});
+    } catch (e) {
+      error = e as { code?: string };
+    }
+    expect(error?.code).toBe('Failure_ActionCancelled');
+    expect(error?.message).toMatch(/Cancelled/);
+  });
+});
