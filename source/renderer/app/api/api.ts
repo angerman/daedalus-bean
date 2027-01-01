@@ -1651,10 +1651,11 @@ export default class AdaApi {
     logger.debug('AdaApi::createHardwareWallet called', {
       parameters: filterLogData(request),
     });
-    const { walletName, accountPublicKey } = request;
+    const { walletName, accountPublicKey, deviceKind } = request;
     const walletInitData = {
       name: walletName,
       account_public_key: accountPublicKey,
+      ...(deviceKind ? { device_kind: deviceKind } : {}),
     };
 
     try {

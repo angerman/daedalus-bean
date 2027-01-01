@@ -598,6 +598,7 @@ export default class WalletsStore extends Store {
       const wallet = await this.createHardwareWalletRequest.execute({
         walletName,
         accountPublicKey,
+        deviceKind: deviceType,
       });
       await this.stores.hardwareWallets._setHardwareWalletLocalData({
         walletId: wallet.id,

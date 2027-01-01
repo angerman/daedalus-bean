@@ -30,7 +30,8 @@ import {
   type HardwareWalletKeys,
 } from '../hw/HardwareSigningRequest';
 import {
-  hardwareTransportKind,
+  hardwareDeviceKind,
+  requireHardwareDeviceKind,
   loadHardwareWalletKeys,
   resolveHardwareNetwork,
   signCip30TransactionWithHardwareWallet,
@@ -1190,12 +1191,31 @@ describe('network and transport resolution', () => {
     );
   });
 
-  it('accepts only the appliance transport labels', () => {
-    expect(hardwareTransportKind('ledger')).toBe('ledger');
-    expect(hardwareTransportKind('trezor')).toBe('trezor');
-    expect(hardwareTransportKind('Ledger')).toBeNull();
-    expect(hardwareTransportKind('vault')).toBeNull();
-    expect(hardwareTransportKind(undefined)).toBeNull();
+  it('accepts exactly the appliance transport and device labels', () => {
+    // Cip30BridgeService emits signingTransport 'vault' | 'hardware' and, for
+    // hardware, deviceKind 'ledger' | 'trezor' | null (WalletRegistry.DEVICE_KINDS).
+    expect(hardwareDeviceKind('hardware', 'ledger')).toBe('ledger');
+    expect(hardwareDeviceKind('hardware', 'trezor')).toBe('trezor');
+    expect(hardwareDeviceKind('hardware', null)).toBeNull();
+    expect(hardwareDeviceKind('hardware', undefined)).toBeNull();
+    expect(hardwareDeviceKind('hardware', 'Ledger')).toBeNull();
+    expect(hardwareDeviceKind('hardware', 'webhid-ledger')).toBeNull();
+    expect(hardwareDeviceKind('vault', 'ledger')).toBeNull();
+    // The pre-contract transport labels are no longer accepted.
+    expect(hardwareDeviceKind('ledger', 'ledger')).toBeNull();
+    expect(hardwareDeviceKind('trezor', 'trezor')).toBeNull();
+    expect(hardwareDeviceKind('Hardware', 'ledger')).toBeNull();
+    expect(hardwareDeviceKind(undefined, undefined)).toBeNull();
+
+    expect(requireHardwareDeviceKind('trezor')).toBe('trezor');
+    expectProofGeneration(
+      () => requireHardwareDeviceKind(null),
+      /does not know which device \(Ledger or Trezor\)/
+    );
+    expectProofGeneration(
+      () => requireHardwareDeviceKind('yubikey'),
+      /Re-add the hardware wallet/
+    );
   });
 });
 
@@ -1559,12 +1579,17 @@ describe('defaultCip30Signer', () => {
       method: 'signTx',
       dAppOrigin: DAPP,
       network: 'preprod',
-      signingTransport: 'ledger',
+      // Appliance-derived: transport + device + bound wallet, all top-level.
+      signingTransport: 'hardware',
+      deviceKind: 'ledger',
+      walletId: 'a-hw',
       params: {
         txHex,
         partialSign: false,
-        walletId: 'a-hw',
-        // Hostile extras a dApp could forward: none may influence signing.
+        // Hostile extras a dApp could forward: none may influence signing
+        // (the appliance strips them; the shim must not read them either).
+        walletId: 'evil-wallet',
+        deviceKind: 'trezor',
         ledgerRequest: {
           inputs: [{ path: "1852'/1815'/0'/0/7" }],
           outputs: [],
@@ -1601,10 +1626,39 @@ describe('defaultCip30Signer', () => {
         id: 'r3',
         method: 'signData',
         dAppOrigin: DAPP,
-        signingTransport: 'ledger',
+        signingTransport: 'hardware',
+        deviceKind: 'ledger',
         params: { addr: 'addr_test1x', payloadHex: '00' },
       })
     ).resolves.toEqual({});
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on a hardware request whose device kind the appliance does not know', async () => {
+    const { spy, modal } = loadModalWithSpy();
+    for (const deviceKind of [null, undefined] as const) {
+      let error: unknown;
+      try {
+        await modal.defaultCip30Signer({
+          id: 'r4',
+          method: 'signTx',
+          dAppOrigin: DAPP,
+          network: 'preprod',
+          signingTransport: 'hardware',
+          deviceKind,
+          walletId: 'a-hw',
+          // A dApp hint must never fill the gap.
+          params: { txHex, deviceKind: 'ledger', signingTransport: 'ledger' } as never,
+        });
+      } catch (e) {
+        error = e;
+      }
+      // The isolated module registry has its own Cip30Error class: match the payload.
+      const payload = (error as Cip30Error).toPayload();
+      expect(payload.kind).toBe('TxSignError');
+      expect(payload.code).toBe(1);
+      expect(payload.info).toMatch(/does not know which device \(Ledger or Trezor\)/);
+    }
     expect(spy).not.toHaveBeenCalled();
   });
 });

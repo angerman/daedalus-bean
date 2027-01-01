@@ -811,6 +811,18 @@ export function summarizeInspectedTx(insp: InspectedTx): string[] {
   });
   if (insp.fee !== null) lines.push(`Fee: ${formatAda(insp.fee)}`);
   lines.push(...summarizeCollateralAndMint(insp));
+  lines.push(...summarizeGovernance(insp));
+  return lines;
+}
+
+/**
+ * The governance section of a decoded transaction: certificates,
+ * withdrawals, required signers, votes, proposals, treasury fields and the
+ * auxiliary data hash. The appliance summary does not carry these, so both
+ * the shim-only and the appliance-summary views render them from the bytes.
+ */
+export function summarizeGovernance(insp: InspectedTx): string[] {
+  const lines: string[] = [];
   insp.certs.forEach((cert) => {
     lines.push(
       cert.deprecated

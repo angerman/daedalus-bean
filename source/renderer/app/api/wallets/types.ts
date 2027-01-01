@@ -281,6 +281,8 @@ export type TransferFundsResponse = {
 export type CreateHardwareWalletRequest = {
   walletName: string;
   accountPublicKey: string;
+  /** Device behind the watch-only wallet; the appliance records it for CIP-30 signing. */
+  deviceKind?: 'ledger' | 'trezor';
 };
 export type GetCurrencyListResponse = Array<Currency>;
 export type GetCurrencyRateRequest = LocalizedCurrency;

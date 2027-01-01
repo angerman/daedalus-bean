@@ -17,6 +17,32 @@
  * repo's package version. Extensions ride `enable({ extensions })` /
  * `api.getExtensions()`; CIP-95 (cip 95) additionally namespaces its
  * governance endpoints under `api.cip95`.
+ *
+ * Approval request JSON (`POST /api/cip30/requests` response and
+ * `GET /api/cip30/requests/<id>`; `Cip30BridgeService.requestJson`). The
+ * appliance emits the fields top-level and again under `request`:
+ *
+ *   id, requestId      string   same value; the approval id
+ *   method             string   enable | signTx | signData | submitTx | cip95.signData
+ *   dAppOrigin         string   https origin (http only for localhost)
+ *   params             object   dApp params with signingTransport, deviceKind,
+ *                               ledgerRequest, trezorRequest, walletId and
+ *                               wallet_id already stripped by the appliance
+ *   network            string   appliance boot network (authoritative)
+ *   signingTransport   string   'vault' (hot wallet, signs appliance-side) |
+ *                               'hardware' (watch-only wallet, signs on a device)
+ *   deviceKind         string?  only with signingTransport 'hardware':
+ *                               'ledger' | 'trezor' | null (unknown → fail closed)
+ *   walletId           string   the wallet bound to the origin at enable time
+ *   walletName         string   its operator-facing name
+ *   summary            object?  signTx/submitTx only; appliance-derived
+ *   status             string   pending | approved | rejected | failed | expired
+ *   createdAt          string   ISO-8601 instant
+ *   expiresAt          string   ISO-8601 instant; the only approval deadline
+ *
+ * `validateApprovalRequest` carries exactly these fields (plus the CIP-45
+ * `peerLabel` and negotiated `extensions`); `status` is consumed by the
+ * pending-request poller, not the modal.
  */
 
 export const CIP30_API_VERSION = '1';
@@ -457,7 +483,17 @@ export type Cip30ApprovalRequest = {
   network?: string | number;
   /** Governance extension state negotiated at enable time (CIP-95: cip 95). */
   extensions?: Cip30Extension[];
+  /** Appliance-derived: 'vault' | 'hardware' (see the contract block above). */
   signingTransport?: string;
+  /**
+   * Only when `signingTransport` is 'hardware': the device recorded at
+   * wallet creation, exactly 'ledger' | 'trezor', or null when the appliance
+   * does not know — the signer then fails closed instead of guessing.
+   */
+  deviceKind?: Cip30DeviceKind | null;
+  /** The wallet bound to the dApp origin (P1-6): shown so the operator knows who signs. */
+  walletId?: string;
+  walletName?: string;
   createdAt?: string;
   expiresAt?: string;
   /**
@@ -468,6 +504,13 @@ export type Cip30ApprovalRequest = {
    */
   summary?: Record<string, unknown>;
 };
+
+/** Exactly the device kinds the appliance records (`WalletRegistry.DEVICE_KINDS`). */
+export type Cip30DeviceKind = 'ledger' | 'trezor';
+
+export function parseDeviceKind(raw: unknown): Cip30DeviceKind | null {
+  return raw === 'ledger' || raw === 'trezor' ? raw : null;
+}
 
 export type Cip30Resolution =
   | { decision: 'approved'; witness?: unknown; result?: unknown }
@@ -596,6 +639,14 @@ export function validateApprovalRequest(raw: unknown): Cip30ApprovalRequest {
   }
   if (typeof raw.signingTransport === 'string')
     request.signingTransport = raw.signingTransport;
+  // deviceKind travels only with hardware transports; anything but the two
+  // exact appliance values is null, which the signer refuses (fail closed).
+  if (request.signingTransport === 'hardware')
+    request.deviceKind = parseDeviceKind(raw.deviceKind);
+  if (typeof raw.walletId === 'string' && raw.walletId !== '')
+    request.walletId = raw.walletId;
+  if (typeof raw.walletName === 'string' && raw.walletName !== '')
+    request.walletName = raw.walletName;
   if (typeof raw.createdAt === 'string') request.createdAt = raw.createdAt;
   if (typeof raw.expiresAt === 'string') request.expiresAt = raw.expiresAt;
   if (isRecord(raw.summary)) request.summary = raw.summary;

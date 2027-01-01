@@ -13,6 +13,8 @@ import { bech32 } from 'bech32';
 import {
   CIP30_APPROVAL_MODAL_ID,
   renderCip30ApprovalModal,
+  signingTransportLabel,
+  signingWalletLabel,
 } from '../cip30/Cip30ApprovalModal';
 import type { Cip30ApprovalRequest } from '../cip30/Cip30Contract';
 import { validateApprovalRequest } from '../cip30/Cip30Contract';
@@ -192,16 +194,17 @@ function matchingSummary(
     network: 'mainnet',
     resolved: true,
     isValid: insp.isValid,
+    // Wire form: every integer is a decimal string (Cip30TxInspector.inputsJson).
     inputs: insp.inputs.map((i) => ({
       txHash: i.txIdHex,
-      index: i.index,
+      index: String(i.index),
       own: true,
       lovelace: '6500000',
       assets: [],
     })),
     collateral: insp.collateral.map((i) => ({
       txHash: i.txIdHex,
-      index: i.index,
+      index: String(i.index),
       own: true,
       lovelace: '5000000',
       assets: [],
@@ -758,5 +761,223 @@ describe('CIP-45 appliance lifecycle', () => {
     expect(
       fake.calls.filter((c) => c === 'POST /api/cip30/requests')
     ).toHaveLength(1);
+  });
+});
+
+/**
+ * Verbatim `POST /api/cip30/requests` response from bean-wallet e5f1cc95+
+ * (probe over the installDist) for the appliance-e2e `CRAFTED_TX`: a hot
+ * wallet, one unresolved external input, one external output. Every integer
+ * is a decimal string — including `inputs[].index` — and the modal must
+ * accept it as-is; before this fixture it blocked approval with
+ * "Malformed appliance summary: inputs[0].index".
+ */
+const WALLET_E2E_REQUEST_JSON = {
+  id: 'fc682042-b2a2-4744-b9db-70539fd92993',
+  requestId: 'fc682042-b2a2-4744-b9db-70539fd92993',
+  method: 'signTx',
+  dAppOrigin: 'https://dapp.example',
+  params: {
+    txHex:
+      '84a400818258201111111111111111111111111111111111111111111111111111111111111111000181a200581d6100000000000000000000000000000000000000000000000000000000011a000f4240021a00029920031a3b9ac9ffa0f5f6',
+    partialSign: false,
+  },
+  network: 'mainnet',
+  signingTransport: 'vault',
+  walletId: '34d40970f6641fdbe192a4b74266b7d47a76abad',
+  walletName: 'Hot',
+  summary: {
+    version: 1,
+    networkId: 1,
+    network: 'mainnet',
+    resolved: false,
+    isValid: true,
+    inputs: [
+      {
+        txHash: '1111111111111111111111111111111111111111111111111111111111111111',
+        index: '0',
+        own: false,
+        lovelace: null,
+        assets: null,
+      },
+    ],
+    collateral: [],
+    collateralReturn: null,
+    totalCollateral: null,
+    collateralAtRisk: null,
+    outputs: [
+      {
+        address: '6100000000000000000000000000000000000000000000000000000000',
+        bech32: 'addr1vyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkdl5mw',
+        own: false,
+        lovelace: '1000000',
+        assets: [],
+      },
+    ],
+    fee: '170272',
+    walletDelta: { lovelace: null, assets: null },
+    mint: [],
+    validity: { invalidBefore: null, invalidHereafter: '999999999' },
+  },
+  status: 'pending',
+  createdAt: '2027-01-01T07:03:50.747649Z',
+  expiresAt: '2027-01-01T07:05:50.747649Z',
+};
+
+describe('appliance summary wire form (bean-wallet Cip30TxInspector)', () => {
+  it('accepts decimal-string input indexes and keeps approval enabled for the live e2e request', () => {
+    const raw = { ...WALLET_E2E_REQUEST_JSON, request: WALLET_E2E_REQUEST_JSON };
+    const req = validateApprovalRequest(raw);
+    const handle = renderCip30ApprovalModal(req, {
+      fetchFn: okFetch() as never,
+      signer: async () => ({}),
+    });
+    const text = modalText();
+    expect(text).not.toContain('Malformed appliance summary');
+    expect(text).not.toContain('Approval is disabled');
+    expect(text).toContain('Inputs: 1 (0 from this wallet) · Outputs: 1');
+    expect(text).toContain('Fee: 0.170272 ADA');
+    expect(text).toContain('Wallet: Hot (34d40970f6641fdbe192a4b74266b7d47a76abad)');
+    expect(text).toContain('Signing transport: vault');
+    expect(approveButton().disabled).toBe(false);
+    handle.dispose();
+
+    // A safe-integer number is tolerated like every other integer field; anything
+    // else (negative, fractional, non-numeric) still blocks.
+    const summary = WALLET_E2E_REQUEST_JSON.summary;
+    const withIndex = (index: unknown) =>
+      parseApplianceSummary({
+        ...summary,
+        inputs: [{ ...summary.inputs[0], index }],
+      });
+    expect(withIndex(0)?.inputs[0].index).toBe(0);
+    expect(withIndex('7')?.inputs[0].index).toBe(7);
+    for (const bad of ['-1', -1, '1.5', 1.5, 'x', '', null, undefined, true]) {
+      expect(() => withIndex(bad)).toThrow('Malformed appliance summary: inputs[0].index');
+    }
+  });
+
+  it('keeps the governance section from the bytes when the appliance summary is valid', () => {
+    // The appliance-e2e DRep vote: CRAFTED_TX plus body key 19 (voting
+    // procedures) — a YES vote by a DRep key hash on action 33…33#0. The
+    // appliance summary does not describe votes, so they must still come
+    // from the decoded bytes alongside the summary lines.
+    const drepHash = 'ab'.repeat(28);
+    const txHex = WALLET_E2E_REQUEST_JSON.params.txHex
+      .replace('84a4', '84a5')
+      .replace(/a0f5f6$/, '13a18202581c' + drepHash + 'a1825820' + '33'.repeat(32) + '008201f6a0f5f6');
+    const raw = {
+      ...WALLET_E2E_REQUEST_JSON,
+      params: { txHex, partialSign: true },
+    };
+    const handle = renderCip30ApprovalModal(validateApprovalRequest(raw), {
+      fetchFn: okFetch() as never,
+      signer: async () => ({}),
+    });
+    const summaryText =
+      document.querySelector('[data-testid="cip30-summary"]')?.textContent || '';
+    expect(summaryText).toContain('Inputs: 1 (0 from this wallet) · Outputs: 1');
+    expect(summaryText).toContain(`Vote (drep key:${drepHash}): YES on ${'33'.repeat(32)}#0`);
+    expect(summaryText).toContain('Governance content above comes from the decoded transaction body');
+    expect(summaryText).not.toContain('Approval is disabled');
+    expect(approveButton().disabled).toBe(false);
+    handle.dispose();
+  });
+});
+
+// The appliance (Cip30BridgeService.requestJson) reports signingTransport
+// 'vault' | 'hardware' and, for hardware, deviceKind 'ledger' | 'trezor' |
+// null from the wallet's stored record; the shim must accept exactly that.
+describe('M1 signing transport contract (appliance requestJson ↔ shim)', () => {
+  const WALLET_ID = '0123456789abcdef0123456789abcdef01234567';
+
+  /** The merged modal/poller shape the appliance emits (top-level + nested `request`). */
+  function applianceRequestJson(
+    txHex: string,
+    extra: Record<string, unknown>
+  ): Record<string, unknown> {
+    const inner = {
+      id: 'req-9',
+      requestId: 'req-9',
+      method: 'signTx',
+      dAppOrigin: 'https://dapp.example',
+      params: { txHex, partialSign: false },
+      network: 'mainnet',
+      walletId: WALLET_ID,
+      walletName: 'Nano X',
+      status: 'pending',
+      createdAt: '2027-01-01T00:00:00Z',
+      expiresAt: '2027-01-01T00:03:00Z',
+      ...extra,
+    };
+    return { ...inner, request: inner };
+  }
+
+  it('carries deviceKind only for hardware transports and never guesses it', () => {
+    const txHex = buildTx({ net: 1 });
+    const ledger = validateApprovalRequest(
+      applianceRequestJson(txHex, { signingTransport: 'hardware', deviceKind: 'ledger' })
+    );
+    expect(ledger.signingTransport).toBe('hardware');
+    expect(ledger.deviceKind).toBe('ledger');
+    expect(ledger.walletId).toBe(WALLET_ID);
+    expect(ledger.walletName).toBe('Nano X');
+    expect(ledger.expiresAt).toBe('2027-01-01T00:03:00Z');
+    expect(
+      validateApprovalRequest(
+        applianceRequestJson(txHex, { signingTransport: 'hardware', deviceKind: 'trezor' })
+      ).deviceKind
+    ).toBe('trezor');
+    // Unknown device: the appliance emits null; anything foreign is treated the same.
+    for (const deviceKind of [null, undefined, 'Ledger', 'webhid-ledger', 1]) {
+      const r = validateApprovalRequest(
+        applianceRequestJson(txHex, { signingTransport: 'hardware', deviceKind })
+      );
+      expect(r.deviceKind).toBeNull();
+      expect('deviceKind' in r).toBe(true);
+    }
+    // Vault requests carry no deviceKind at all, even if one were present.
+    const vault = validateApprovalRequest(
+      applianceRequestJson(txHex, { signingTransport: 'vault', deviceKind: 'ledger' })
+    );
+    expect(vault.signingTransport).toBe('vault');
+    expect('deviceKind' in vault).toBe(false);
+  });
+
+  it('labels the transport from the appliance values and names the bound wallet', () => {
+    expect(signingTransportLabel('vault')).toBe('vault');
+    expect(signingTransportLabel('vault', 'ledger')).toBe('vault');
+    expect(signingTransportLabel('hardware', 'ledger')).toBe('hardware (Ledger)');
+    expect(signingTransportLabel('hardware', 'trezor')).toBe('hardware (Trezor)');
+    expect(signingTransportLabel('hardware', null)).toBe('hardware (unknown device)');
+    expect(signingTransportLabel('hardware')).toBe('hardware (unknown device)');
+    // Pre-contract labels are not appliance values any more.
+    expect(signingTransportLabel('ledger')).toBe('unknown');
+    expect(signingTransportLabel('trezor', 'trezor')).toBe('unknown');
+    expect(signingTransportLabel(undefined)).toBe('unknown');
+
+    expect(signingWalletLabel({ walletId: WALLET_ID, walletName: 'Nano X' })).toBe(
+      `Nano X (${WALLET_ID})`
+    );
+    expect(signingWalletLabel({ walletId: WALLET_ID })).toBe(WALLET_ID);
+    expect(signingWalletLabel({})).toBe('not reported by the appliance');
+
+    const txHex = buildTx({ net: 1 });
+    const handle = renderCip30ApprovalModal(
+      request(txHex, {
+        signingTransport: 'hardware',
+        deviceKind: null,
+        walletId: WALLET_ID,
+        walletName: 'Nano X',
+      }),
+      { fetchFn: okFetch() as never }
+    );
+    expect(
+      document.querySelector('[data-testid="cip30-wallet"]')?.textContent
+    ).toBe(`Wallet: Nano X (${WALLET_ID})`);
+    expect(
+      document.querySelector('[data-testid="cip30-transport"]')?.textContent
+    ).toBe('Signing transport: hardware (unknown device)');
+    handle.dispose();
   });
 });
