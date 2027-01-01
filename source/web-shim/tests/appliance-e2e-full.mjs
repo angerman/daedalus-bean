@@ -1127,7 +1127,12 @@ try {
       staged.previousGeneration == null && !existsSync(join(tmp, 'previous-generation')),
       'no rollback target recorded without a booted generation (fail-closed, no blind reboot)'
     );
-    f6.check(existsSync(otaStageLog), 'stage command stub executed by real daedalus-ota.py --apply');
+    // daedalus-ota.py records `staged` before it runs --stage-command, so the
+    // stub log can land a moment after the state flip: wait for it.
+    const stageLogSeen = await waitFor('ota stage stub log', 15000, async () =>
+      existsSync(otaStageLog) ? true : null
+    ).catch(() => false);
+    f6.check(stageLogSeen === true, 'stage command stub executed by real daedalus-ota.py --apply');
     const wrapperArgv = existsSync(otaWrapperLog) ? readFileSync(otaWrapperLog, 'utf8') : '';
     f6.check(wrapperArgv.includes('--apply') && wrapperArgv.includes('--confirm'), 'backend invoked OTA helper with --apply --confirm');
     const appliedText = await waitFor('banner applied status', 15000, async () =>
