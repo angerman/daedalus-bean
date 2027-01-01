@@ -105,7 +105,10 @@ function signTxRequest(
     method: 'signTx',
     dAppOrigin: 'https://swap.example',
     network: 'mainnet',
-    signingTransport: 'ledger',
+    signingTransport: 'hardware',
+    deviceKind: 'ledger',
+    walletId: 'a1b2c3d4e5f60718293a4b5c6d7e8f9011223344',
+    walletName: 'Ledger Nano',
     params: {
       txHex: TX_HEX,
       summary: {
@@ -363,7 +366,11 @@ describe('Cip30ApprovalModal rendering', () => {
     ).toBe('Sign transaction');
     expect(
       el?.querySelector('[data-testid="cip30-transport"]')?.textContent
-    ).toContain('WebHID Ledger');
+    ).toBe('Signing transport: hardware (Ledger)');
+    // P1-6: the bound wallet is named before the operator approves.
+    expect(
+      el?.querySelector('[data-testid="cip30-wallet"]')?.textContent
+    ).toBe('Wallet: Ledger Nano (a1b2c3d4e5f60718293a4b5c6d7e8f9011223344)');
     // CSP-safe: no inline handlers or script elements inside the modal.
     expect(el?.querySelector('script')).toBeNull();
     el?.querySelectorAll('*').forEach((node) => {
@@ -386,7 +393,7 @@ describe('Cip30ApprovalModal rendering', () => {
     expect(badge?.getAttribute('data-tone')).toBe('neutral');
     expect(
       document.querySelector('[data-testid="cip30-transport"]')?.textContent
-    ).toContain('Testnet Vault');
+    ).toBe('Signing transport: vault');
     handle.dispose();
   });
 

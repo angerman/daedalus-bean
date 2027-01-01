@@ -20,7 +20,12 @@
  */
 
 import { bech32 } from 'bech32';
-import { Cip30Error, normalizeNetworkName } from '../cip30/Cip30Contract';
+import {
+  Cip30Error,
+  normalizeNetworkName,
+  parseDeviceKind,
+  type Cip30DeviceKind,
+} from '../cip30/Cip30Contract';
 import { NETWORKS, type NetworkId } from '../network/NetworkConfig';
 import {
   CborReader,
@@ -47,15 +52,43 @@ import {
 } from './HardwareSigningRequest';
 import { WebHardwareWalletBridge } from './WebHardwareWalletBridge';
 
-export type HardwareTransportKind = 'ledger' | 'trezor';
+export type HardwareTransportKind = Cip30DeviceKind;
 
-/** The appliance's transport label, exact match only (`Cip30BridgeService.resolve`). */
-export function hardwareTransportKind(
-  signingTransport: unknown
+/** True when the appliance request signs on a device (`signingTransport: 'hardware'`). */
+export function isHardwareTransport(signingTransport: unknown): boolean {
+  return signingTransport === 'hardware';
+}
+
+/**
+ * The device mapper for an appliance request: `signingTransport` must be the
+ * exact appliance label `hardware` and `deviceKind` exactly `ledger` or
+ * `trezor` (what `Cip30BridgeService.requestJson` emits from the wallet's
+ * stored record). Everything else — vault, the pre-contract `ledger` /
+ * `trezor` transport labels, a null or foreign `deviceKind` — is null.
+ */
+export function hardwareDeviceKind(
+  signingTransport: unknown,
+  deviceKind: unknown
 ): HardwareTransportKind | null {
-  return signingTransport === 'ledger' || signingTransport === 'trezor'
-    ? signingTransport
-    : null;
+  return isHardwareTransport(signingTransport) ? parseDeviceKind(deviceKind) : null;
+}
+
+/**
+ * The device mapper for a hardware request, or TxSignError ProofGeneration
+ * when the appliance did not record which device holds the wallet's keys.
+ * No guessing and no dApp-supplied hint: the operator re-adds the wallet
+ * from its device so the appliance stores `deviceKind`.
+ */
+export function requireHardwareDeviceKind(
+  deviceKind: unknown
+): HardwareTransportKind {
+  const kind = parseDeviceKind(deviceKind);
+  if (kind) return kind;
+  throw proofGenerationError(
+    'The appliance does not know which device (Ledger or Trezor) holds this ' +
+      "wallet's keys, so the transaction cannot be signed. Re-add the hardware " +
+      'wallet from the device so the appliance records its kind, then retry.'
+  );
 }
 
 export type HardwareCip30SignInput = {
@@ -378,8 +411,9 @@ function decodeApprovedTransaction(txHex: unknown): DecodedTransaction {
 
 /**
  * Sign the approved `txHex` on the device and return the witness set hex.
- * Never reads `ledgerRequest` / `trezorRequest` / `signingTransport` from
- * the dApp params: callers pass the appliance's transport label.
+ * Never reads `ledgerRequest` / `trezorRequest` / `signingTransport` /
+ * `deviceKind` from the dApp params: callers pass the appliance's
+ * top-level `deviceKind` (see `hardwareDeviceKind`).
  */
 export async function signCip30TransactionWithHardwareWallet(
   input: HardwareCip30SignInput,

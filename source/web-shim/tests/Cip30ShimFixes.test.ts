@@ -13,6 +13,8 @@ import { bech32 } from 'bech32';
 import {
   CIP30_APPROVAL_MODAL_ID,
   renderCip30ApprovalModal,
+  signingTransportLabel,
+  signingWalletLabel,
 } from '../cip30/Cip30ApprovalModal';
 import type { Cip30ApprovalRequest } from '../cip30/Cip30Contract';
 import { validateApprovalRequest } from '../cip30/Cip30Contract';
@@ -758,5 +760,102 @@ describe('CIP-45 appliance lifecycle', () => {
     expect(
       fake.calls.filter((c) => c === 'POST /api/cip30/requests')
     ).toHaveLength(1);
+  });
+});
+
+// The appliance (Cip30BridgeService.requestJson) reports signingTransport
+// 'vault' | 'hardware' and, for hardware, deviceKind 'ledger' | 'trezor' |
+// null from the wallet's stored record; the shim must accept exactly that.
+describe('M1 signing transport contract (appliance requestJson ↔ shim)', () => {
+  const WALLET_ID = '0123456789abcdef0123456789abcdef01234567';
+
+  /** The merged modal/poller shape the appliance emits (top-level + nested `request`). */
+  function applianceRequestJson(
+    txHex: string,
+    extra: Record<string, unknown>
+  ): Record<string, unknown> {
+    const inner = {
+      id: 'req-9',
+      requestId: 'req-9',
+      method: 'signTx',
+      dAppOrigin: 'https://dapp.example',
+      params: { txHex, partialSign: false },
+      network: 'mainnet',
+      walletId: WALLET_ID,
+      walletName: 'Nano X',
+      status: 'pending',
+      createdAt: '2027-01-01T00:00:00Z',
+      expiresAt: '2027-01-01T00:03:00Z',
+      ...extra,
+    };
+    return { ...inner, request: inner };
+  }
+
+  it('carries deviceKind only for hardware transports and never guesses it', () => {
+    const txHex = buildTx({ net: 1 });
+    const ledger = validateApprovalRequest(
+      applianceRequestJson(txHex, { signingTransport: 'hardware', deviceKind: 'ledger' })
+    );
+    expect(ledger.signingTransport).toBe('hardware');
+    expect(ledger.deviceKind).toBe('ledger');
+    expect(ledger.walletId).toBe(WALLET_ID);
+    expect(ledger.walletName).toBe('Nano X');
+    expect(ledger.expiresAt).toBe('2027-01-01T00:03:00Z');
+    expect(
+      validateApprovalRequest(
+        applianceRequestJson(txHex, { signingTransport: 'hardware', deviceKind: 'trezor' })
+      ).deviceKind
+    ).toBe('trezor');
+    // Unknown device: the appliance emits null; anything foreign is treated the same.
+    for (const deviceKind of [null, undefined, 'Ledger', 'webhid-ledger', 1]) {
+      const r = validateApprovalRequest(
+        applianceRequestJson(txHex, { signingTransport: 'hardware', deviceKind })
+      );
+      expect(r.deviceKind).toBeNull();
+      expect('deviceKind' in r).toBe(true);
+    }
+    // Vault requests carry no deviceKind at all, even if one were present.
+    const vault = validateApprovalRequest(
+      applianceRequestJson(txHex, { signingTransport: 'vault', deviceKind: 'ledger' })
+    );
+    expect(vault.signingTransport).toBe('vault');
+    expect('deviceKind' in vault).toBe(false);
+  });
+
+  it('labels the transport from the appliance values and names the bound wallet', () => {
+    expect(signingTransportLabel('vault')).toBe('vault');
+    expect(signingTransportLabel('vault', 'ledger')).toBe('vault');
+    expect(signingTransportLabel('hardware', 'ledger')).toBe('hardware (Ledger)');
+    expect(signingTransportLabel('hardware', 'trezor')).toBe('hardware (Trezor)');
+    expect(signingTransportLabel('hardware', null)).toBe('hardware (unknown device)');
+    expect(signingTransportLabel('hardware')).toBe('hardware (unknown device)');
+    // Pre-contract labels are not appliance values any more.
+    expect(signingTransportLabel('ledger')).toBe('unknown');
+    expect(signingTransportLabel('trezor', 'trezor')).toBe('unknown');
+    expect(signingTransportLabel(undefined)).toBe('unknown');
+
+    expect(signingWalletLabel({ walletId: WALLET_ID, walletName: 'Nano X' })).toBe(
+      `Nano X (${WALLET_ID})`
+    );
+    expect(signingWalletLabel({ walletId: WALLET_ID })).toBe(WALLET_ID);
+    expect(signingWalletLabel({})).toBe('not reported by the appliance');
+
+    const txHex = buildTx({ net: 1 });
+    const handle = renderCip30ApprovalModal(
+      request(txHex, {
+        signingTransport: 'hardware',
+        deviceKind: null,
+        walletId: WALLET_ID,
+        walletName: 'Nano X',
+      }),
+      { fetchFn: okFetch() as never }
+    );
+    expect(
+      document.querySelector('[data-testid="cip30-wallet"]')?.textContent
+    ).toBe(`Wallet: Nano X (${WALLET_ID})`);
+    expect(
+      document.querySelector('[data-testid="cip30-transport"]')?.textContent
+    ).toBe('Signing transport: hardware (unknown device)');
+    handle.dispose();
   });
 });

@@ -3,19 +3,21 @@
  *
  * Rendered at `/cip30/approve?req=<id>` (opened by the MV3 extension's
  * background worker, or directly in the Daedalus web app). Shows the
- * requesting dApp origin, network badge, exact ADA/asset delta, fee,
- * script hashes, and signing transport, then posts the human decision to
- * `/api/cip30/requests/<id>/resolve` with the `X-Daedalus-Request: 1`
- * CSRF guard. Signing goes through WebHardwareWalletBridge when the
- * appliance request carries a hardware payload; otherwise the witness is
- * produced appliance-side (testnet vault) on resolve.
+ * requesting dApp origin, network badge, the bound wallet, exact ADA/asset
+ * delta, fee, script hashes, and signing transport, then posts the human
+ * decision to `/api/cip30/requests/<id>/resolve` with the
+ * `X-Daedalus-Request: 1` CSRF guard. Signing goes through
+ * WebHardwareWalletBridge when the appliance request has
+ * `signingTransport: 'hardware'` (device from `deviceKind`); otherwise the
+ * witness is produced appliance-side (vault) on resolve.
  *
  * CSP-safe by construction: DOM built with createElement/textContent
  * only, no inline scripts or handlers (addEventListener throughout).
  */
 
 import {
-  hardwareTransportKind,
+  isHardwareTransport,
+  requireHardwareDeviceKind,
   signCip30TransactionWithHardwareWallet,
 } from '../hw/HardwareCip30Signer';
 import {
@@ -71,21 +73,41 @@ export function hasActiveApprovalModal(id: string): boolean {
   return activeApprovalIds.has(id);
 }
 
-export type Cip30SigningTransport = 'ledger' | 'trezor' | 'vault' | 'unknown';
+/** Operator-facing labels for the appliance's `signingTransport` / `deviceKind` pair. */
+export const SIGNING_TRANSPORT_LABELS = {
+  vault: 'vault',
+  ledger: 'hardware (Ledger)',
+  trezor: 'hardware (Trezor)',
+  hardwareUnknown: 'hardware (unknown device)',
+  unknown: 'unknown',
+} as const;
 
-export const SIGNING_TRANSPORT_LABELS: Record<Cip30SigningTransport, string> = {
-  ledger: 'WebHID Ledger',
-  trezor: 'Trezor',
-  vault: 'Testnet Vault',
-  unknown: 'Hardware wallet / vault',
-};
+/**
+ * Exact appliance values only: `vault`, or `hardware` qualified by the
+ * recorded device (`ledger` / `trezor`, else "unknown device" — which the
+ * signer refuses). Any other transport string renders as `unknown`.
+ */
+export function signingTransportLabel(
+  transport: unknown,
+  deviceKind?: unknown
+): string {
+  if (transport === 'vault') return SIGNING_TRANSPORT_LABELS.vault;
+  if (!isHardwareTransport(transport)) return SIGNING_TRANSPORT_LABELS.unknown;
+  if (deviceKind === 'ledger') return SIGNING_TRANSPORT_LABELS.ledger;
+  if (deviceKind === 'trezor') return SIGNING_TRANSPORT_LABELS.trezor;
+  return SIGNING_TRANSPORT_LABELS.hardwareUnknown;
+}
 
-export function signingTransportLabel(transport: unknown): string {
-  const key = String(transport || '').toLowerCase();
-  if (key.includes('ledger')) return SIGNING_TRANSPORT_LABELS.ledger;
-  if (key.includes('trezor')) return SIGNING_TRANSPORT_LABELS.trezor;
-  if (key.includes('vault')) return SIGNING_TRANSPORT_LABELS.vault;
-  return SIGNING_TRANSPORT_LABELS.unknown;
+/** `Wallet: <name> (<id>)` for the wallet the appliance bound to the origin (P1-6). */
+export function signingWalletLabel(request: {
+  walletId?: string;
+  walletName?: string;
+}): string {
+  const { walletId, walletName } = request;
+  if (walletName && walletId) return `${walletName} (${walletId})`;
+  if (walletName) return walletName;
+  if (walletId) return walletId;
+  return 'not reported by the appliance';
 }
 
 export type Cip30Signer = (request: Cip30ApprovalRequest) => Promise<unknown>;
@@ -167,25 +189,30 @@ export async function resolveCip30Request(
 }
 
 /**
- * Default signer: for the appliance's `ledger` / `trezor` transports the
- * device request is derived from the displayed `txHex` (hw/HardwareCip30Signer)
- * and the witness set is returned as CBOR hex, the only shape the appliance
- * accepts for device transports. Client-supplied `ledgerRequest`,
- * `trezorRequest` and `params.signingTransport` are ignored: the device must
- * sign exactly the bytes the operator approved. Anything else resolves with
- * no witness and the appliance completes signing server-side (vault).
+ * Default signer: for the appliance's `hardware` transport the device is the
+ * request's top-level `deviceKind` (`ledger` / `trezor`, recorded by the
+ * appliance at wallet creation), the device request is derived from the
+ * displayed `txHex` (hw/HardwareCip30Signer) and the witness set is returned
+ * as CBOR hex, the only shape the appliance accepts for device transports.
+ * A hardware request without a known `deviceKind` fails closed
+ * (TxSignError ProofGeneration). Client-supplied `ledgerRequest`,
+ * `trezorRequest`, `params.signingTransport`, `params.deviceKind` and
+ * `params.walletId` are ignored: the device must sign exactly the bytes the
+ * operator approved, for the wallet the appliance bound. Anything else
+ * resolves with no witness and the appliance completes signing server-side
+ * (vault).
  */
 export const defaultCip30Signer: Cip30Signer = async (request) => {
   if (request.method !== 'signTx') return {};
-  const kind = hardwareTransportKind(request.signingTransport);
-  if (!kind) return {};
+  if (!isHardwareTransport(request.signingTransport)) return {};
+  const kind = requireHardwareDeviceKind(request.deviceKind);
   const params = (request.params || {}) as Record<string, unknown>;
   return signCip30TransactionWithHardwareWallet({
     kind,
     txHex: params.txHex,
     partialSign: params.partialSign === true,
     network: request.network,
-    walletId: params.walletId,
+    walletId: request.walletId,
     dAppOrigin: request.dAppOrigin,
   });
 };
@@ -498,9 +525,15 @@ export function renderCip30ApprovalModal(
     }
   }
 
+  // P1-6: the operator must see which wallet the appliance bound to this
+  // origin before approving; the appliance never lets the dApp choose it.
+  const walletEl = el('div', `Wallet: ${signingWalletLabel(request)}`);
+  walletEl.dataset.testid = 'cip30-wallet';
+  walletEl.style.cssText = 'margin:0 0 4px;color:#c6d4ee;word-break:break-all;';
+
   const transportEl = el(
     'div',
-    `Signing transport: ${signingTransportLabel(request.signingTransport)}`
+    `Signing transport: ${signingTransportLabel(request.signingTransport, request.deviceKind)}`
   );
   transportEl.dataset.testid = 'cip30-transport';
   transportEl.style.cssText = 'margin:0 0 16px;color:#c6d4ee;';
@@ -656,6 +689,7 @@ export function renderCip30ApprovalModal(
   card.appendChild(badgeRow);
   card.appendChild(detailList);
   if (payloadDetails) card.appendChild(payloadDetails);
+  card.appendChild(walletEl);
   card.appendChild(transportEl);
   card.appendChild(status);
   card.appendChild(actions);
