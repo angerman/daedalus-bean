@@ -720,6 +720,12 @@ try {
       );
     }
     async function clickModal(testid) {
+      if (testid === 'cip30-approve') {
+        // Hot-wallet signing approvals prompt for the spending passphrase.
+        await evalJs(
+          `(() => { const input = document.querySelector('[data-testid="cip30-passphrase"]'); if (input) input.value = ${JSON.stringify(WALLET_PASSPHRASE)}; return true; })()`
+        );
+      }
       await evalJs(
         `document.querySelector('[data-testid="${testid}"]')?.click()`
       );

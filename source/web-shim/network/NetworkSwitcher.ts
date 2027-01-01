@@ -260,10 +260,12 @@ export function mountNetworkSwitcher(options: SwitcherOptions = {}): void {
   tipEl.style.cssText =
     'display:none;margin:0;font-size:12px;color:#aeb8cc;word-break:break-all;';
 
-  // Light mode only: show the Kalxas tip advertised by the backend env
-  // (`networks[<id>].kalxasBase`, honouring --kalxas-urls overrides)
-  // so the popover reflects real indexer sync state. Any failure is
-  // honest "degraded" text, never fabricated tip data.
+  // Light mode only: show the Kalxas tip via the same-origin appliance
+  // proxy (`/api/network/kalxas-tip`, backed by the configured Kalxas
+  // base) so the popover reflects real indexer sync state under the
+  // production CSP `connect-src 'self'` — a direct cross-origin fetch
+  // to the Kalxas base would be blocked. Any failure is honest
+  // "degraded" text, never fabricated tip data.
   const refreshTip = () => {
     const sel = getCurrentSelection();
     if (sel.mode !== 'light-kalxas') {
@@ -271,19 +273,11 @@ export function mountNetworkSwitcher(options: SwitcherOptions = {}): void {
       tipEl.textContent = '';
       return;
     }
-    const env = envRecord() as Record<string, unknown>;
-    const nets = env.networks as
-      | Record<string, Record<string, unknown>>
-      | undefined;
-    const base =
-      (nets?.[sel.network]?.kalxasBase as string) ||
-      (env.kalxasBase as string) ||
-      getNetwork(sel.network).kalxasBase;
     tipEl.style.display = 'block';
     tipEl.textContent = 'Light · Kalxas tip: syncing…';
-    fetch(`${String(base).replace(/\/$/, '')}/block/latest`, {
-      credentials: 'omit',
-      headers: { Accept: 'application/json' },
+    fetch('/api/network/kalxas-tip', {
+      credentials: 'include',
+      headers: { Accept: 'application/json', 'X-Daedalus-Request': '1' },
     })
       .then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);

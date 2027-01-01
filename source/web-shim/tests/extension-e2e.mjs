@@ -437,7 +437,18 @@ async function callApi(sessionId, key, expression, timeoutMs) {
   return awaitCall(sessionId, key, timeoutMs);
 }
 
-/* Direct backend call from Node (no extension involved) for comparisons. */
+/* Direct backend call from Node (no extension involved) for comparisons.
+ * Cookie-less, so it must present the revocable grantToken issued at
+ * enable time (captured from enable/request-status responses below). */
+let directGrantToken = '';
+const directPollTokens = new Map();
+function captureDirectTokens(body, requestId) {
+  if (!body || typeof body !== 'object') return;
+  const grant = body.grantToken || body.result?.grantToken || body.request?.grantToken;
+  if (typeof grant === 'string' && grant) directGrantToken = grant;
+  const poll = body.pollToken || body.request?.pollToken;
+  if (typeof poll === 'string' && poll && requestId) directPollTokens.set(requestId, poll);
+}
 async function direct(method, params = {}) {
   const res = await fetch(`${base}/api/cip30/${method}`, {
     method: 'POST',
@@ -445,10 +456,12 @@ async function direct(method, params = {}) {
       'Content-Type': 'application/json',
       'X-Daedalus-Request': '1',
       'X-CIP30-DApp-Origin': DAPP_ORIGIN,
+      ...(directGrantToken ? { 'X-CIP30-Grant-Token': directGrantToken } : {}),
     },
     body: JSON.stringify(params),
   });
   const body = await res.json().catch(() => ({}));
+  captureDirectTokens(body);
   return { status: res.status, body };
 }
 
@@ -480,6 +493,13 @@ async function waitApprovalPage(label, timeoutMs = 30000) {
   return { targetId: target.targetId, sessionId, requestId, url: target.url, dom };
 }
 async function decide(page, testid) {
+  if (testid === 'cip30-approve') {
+    // Hot-wallet signing approvals prompt for the spending passphrase.
+    await evalIn(
+      page.sessionId,
+      `(() => { const input = document.querySelector('[data-testid="cip30-passphrase"]'); if (input) input.value = ${JSON.stringify(WALLET_PASSPHRASE)}; return true; })()`
+    );
+  }
   await evalIn(page.sessionId, `document.querySelector('[data-testid="${testid}"]')?.click(); true`);
   // Let the resolve POST land before the popup window goes away.
   await sleep(600);
@@ -487,9 +507,18 @@ async function decide(page, testid) {
 }
 async function requestStatus(requestId) {
   const res = await fetch(`${base}/api/cip30/requests/${encodeURIComponent(requestId)}`, {
-    headers: { 'X-Daedalus-Request': '1', 'X-CIP30-DApp-Origin': DAPP_ORIGIN },
+    headers: {
+      'X-Daedalus-Request': '1',
+      'X-CIP30-DApp-Origin': DAPP_ORIGIN,
+      ...(directGrantToken ? { 'X-CIP30-Grant-Token': directGrantToken } : {}),
+      ...(directPollTokens.get(requestId)
+        ? { 'X-CIP30-Poll-Token': directPollTokens.get(requestId) }
+        : {}),
+    },
   });
-  return res.json().catch(() => ({}));
+  const body = await res.json().catch(() => ({}));
+  captureDirectTokens(body, requestId);
+  return body;
 }
 
 // ---------------------------------------------------------------------------
@@ -675,6 +704,11 @@ try {
   check(approvedReq.status === 'approved' && approvedReq.result?.enabled === true, `request ${approval1.requestId.slice(0, 8)}… is approved on the appliance`);
   const enabledNow = await callApi(dapp.sessionId, 'isEnabled1', 'window.cardano.daedalusBean.isEnabled()', 15000);
   check(enabledNow.value === true, 'isEnabled() is true after approval');
+  // A direct (cookie-less) enable refresh returns the revocable grantToken
+  // that later direct() calls present as X-CIP30-Grant-Token.
+  const grantDirect = await direct('enable', {});
+  check(grantDirect.status === 200 && Boolean(directGrantToken),
+    `direct enable returns a grantToken for cookie-less calls (status ${grantDirect.status}, captured=${Boolean(directGrantToken)})`);
 
   // enable({extensions:[{cip:95}]}) -> upgrade needs a fresh approval
   await startCall(dapp.sessionId, 'enable95', 'window.cardano.daedalusBean.enable({ extensions: [{ cip: 95 }] }).then((api) => { window.__api = api; return { ok: true, hasCip95: Boolean(api.cip95), cip95Keys: api.cip95 ? Object.keys(api.cip95).sort() : [] }; })');
@@ -774,6 +808,22 @@ try {
   const submitDecline = await awaitCall(dapp.sessionId, 'submitDecline');
   check(submitDecline.error?.name === 'TxSendError' && submitDecline.error?.code === 1, `rejected submitTx yields TxSendError Refused 1 (${short(submitDecline.error ?? submitDecline.value)})`);
   info('TxSendError Failure (2) is unreachable with --mock-node: the mock ledger accepts every submission');
+
+  // Negative: spoofed origin header with no grantToken and no operator
+  // cookie (Node fetch has no jar) must be rejected 401/403.
+  {
+    const spoofRes = await fetch(`${base}/api/cip30/getBalance`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Daedalus-Request': '1',
+        'X-CIP30-DApp-Origin': 'https://spoofed-extension-e2e.example',
+      },
+      body: '{}',
+    });
+    check(spoofRes.status === 401 || spoofRes.status === 403,
+      `spoofed X-CIP30-DApp-Origin without grantToken/cookie is rejected (${spoofRes.status})`);
+  }
 
   // Revoke from the popup
   popup = await openPage(`chrome-extension://${extId}/popup.html`);

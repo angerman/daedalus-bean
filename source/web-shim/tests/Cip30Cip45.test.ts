@@ -16,6 +16,7 @@ import {
   CIP30_APPROVAL_MODAL_ID,
   parseApprovalRequestId,
   renderCip30ApprovalModal,
+  requiresSpendingPassphrase,
   showPendingCip30Request,
   signDataKeyRole,
 } from '../cip30/Cip30ApprovalModal';
@@ -591,6 +592,59 @@ describe('Cip30ApprovalModal decisions', () => {
     expect(document.getElementById(CIP30_APPROVAL_MODAL_ID)).toBeNull();
   });
 
+  it('requiresSpendingPassphrase: vault signing yes, hardware/enable/submitTx no', () => {
+    expect(requiresSpendingPassphrase({ method: 'signTx', signingTransport: 'vault' })).toBe(true);
+    expect(requiresSpendingPassphrase({ method: 'signData' })).toBe(true);
+    expect(requiresSpendingPassphrase({ method: 'cip95.signData', deviceKind: 'hot' as never })).toBe(true);
+    expect(requiresSpendingPassphrase({ method: 'signTx', signingTransport: 'hardware', deviceKind: 'ledger' })).toBe(false);
+    expect(requiresSpendingPassphrase({ method: 'signData', signingTransport: 'hardware', deviceKind: 'trezor' })).toBe(false);
+    expect(requiresSpendingPassphrase({ method: 'enable', signingTransport: 'vault' })).toBe(false);
+    expect(requiresSpendingPassphrase({ method: 'submitTx', signingTransport: 'vault' })).toBe(false);
+  });
+
+  it('hot-wallet signTx prompts for the spending passphrase and posts it in the resolve body', async () => {
+    const fetchFn = okFetch();
+    const signer = jest.fn(async () => ({ witnessCborHex: 'a1b2' }));
+    const handle = renderCip30ApprovalModal(
+      signTxRequest({ signingTransport: 'vault', deviceKind: undefined, network: 'mainnet' }),
+      { fetchFn: fetchFn as never, signer }
+    );
+    const input = document.querySelector<HTMLInputElement>(
+      '[data-testid="cip30-passphrase"]'
+    );
+    expect(input).not.toBeNull();
+    expect(input?.type).toBe('password');
+    // Approving without a passphrase fails closed: no signer, no resolve POST.
+    await handle.approve();
+    expect(signer).not.toHaveBeenCalled();
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="cip30-status"]')?.textContent)
+      .toContain('spending passphrase');
+    // Typing it and approving posts it, and the field is cleared at once.
+    if (input) input.value = 'correct-horse-spending-1';
+    await handle.approve();
+    expect(input?.value).toBe('');
+    const resolution = await handle.done;
+    expect(resolution).toMatchObject({ decision: 'approved', passphrase: 'correct-horse-spending-1' });
+    const body = JSON.parse((fetchFn.mock.calls[0][1] as { body: string }).body);
+    expect(body.passphrase).toBe('correct-horse-spending-1');
+    expect(body.decision).toBe('approved');
+  });
+
+  it('hardware signTx shows no passphrase field and posts no passphrase', async () => {
+    const fetchFn = okFetch();
+    const handle = renderCip30ApprovalModal(signTxRequest(), {
+      fetchFn: fetchFn as never,
+      signer: async () => ({}),
+    });
+    expect(document.querySelector('[data-testid="cip30-passphrase"]')).toBeNull();
+    await handle.approve();
+    const body = JSON.parse((fetchFn.mock.calls[0][1] as { body: string }).body);
+    expect(body.decision).toBe('approved');
+    expect(body.passphrase).toBeUndefined();
+    await handle.done;
+  });
+
   it('reject posts a rejected resolution and closes', async () => {
     const fetchFn = okFetch();
     const signer = jest.fn(async () => ({}));
@@ -1064,6 +1118,10 @@ describe('createApplianceCip45PeerConnect', () => {
       await flush();
     }
     expect(document.getElementById(CIP30_APPROVAL_MODAL_ID)).not.toBeNull();
+    const passphraseInput = document.querySelector<HTMLInputElement>(
+      '[data-testid="cip30-passphrase"]'
+    );
+    if (passphraseInput) passphraseInput.value = 'test-spending-passphrase';
     (
       document.querySelector('[data-testid="cip30-approve"]') as HTMLButtonElement
     ).click();

@@ -595,14 +595,34 @@ export function createApplianceCip45PeerConnect(
   let approvalQueue: Promise<unknown> = Promise.resolve();
   /** Bumped on disconnect so queued approvals never create requests for a dead peer. */
   let session = 0;
-  const headersFor = (origin: string): Record<string, string> => ({
-    'Content-Type': 'application/json',
-    'X-Daedalus-Request': '1',
-    'X-CIP30-DApp-Origin': origin,
-  });
+  /** Revocable CIP-30 grants per dApp origin (memory only; see headersFor). */
+  const grantTokens = new Map<string, string>();
+  const headersFor = (origin: string): Record<string, string> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Daedalus-Request': '1',
+      'X-CIP30-DApp-Origin': origin,
+    };
+    const grant = grantTokens.get(origin);
+    if (grant) headers['X-CIP30-Grant-Token'] = grant;
+    return headers;
+  };
   const rejectRequest = (id: string, reason: string) => {
     openRequests.delete(id);
     resolveCip30Request(id, { decision: 'rejected', reason }, fetchFn).catch(() => undefined);
+  };
+  const tokenFromBody = (body: unknown, field: string): string | null => {
+    if (!body || typeof body !== 'object') return null;
+    const record = body as Record<string, unknown>;
+    const nested = (record.request ?? record.result) as
+      | Record<string, unknown>
+      | undefined;
+    const value = record[field] ?? nested?.[field];
+    return typeof value === 'string' && value ? value : null;
+  };
+  const captureGrant = (origin: string, body: unknown): void => {
+    const token = tokenFromBody(body, 'grantToken');
+    if (token) grantTokens.set(origin, token);
   };
 
   const peer = new Cip45PeerConnect(createWebRtcTransport(deps.peerOptions), {
@@ -623,6 +643,10 @@ export function createApplianceCip45PeerConnect(
         string,
         unknown
       >;
+      if (!response.ok && (response.status === 401 || response.status === 403)) {
+        grantTokens.delete(request.dAppOrigin);
+      }
+      if (response.ok) captureGrant(request.dAppOrigin, body);
       if (!response.ok) {
         const err = (body.error as Record<string, unknown>) || body;
         // CIP-30 pagination: the appliance answers 400 {maxSize}; relay it
@@ -690,11 +714,18 @@ export function createApplianceCip45PeerConnect(
         params: request.params,
       }),
     });
-    if (!createdRes.ok) throw internalError('Could not create the approval request');
+    if (!createdRes.ok) {
+      if (createdRes.status === 401 || createdRes.status === 403) {
+        grantTokens.delete(request.dAppOrigin);
+      }
+      throw internalError('Could not create the approval request');
+    }
     const createdRaw = (await createdRes.json().catch(() => ({}))) as Record<
       string,
       unknown
     >;
+    const pollToken = tokenFromBody(createdRaw, 'pollToken');
+    captureGrant(request.dAppOrigin, createdRaw);
     const inner = (createdRaw.request as Record<string, unknown>) ?? createdRaw;
     let created: Cip30ApprovalRequest;
     try {
@@ -729,17 +760,29 @@ export function createApplianceCip45PeerConnect(
       `/api/cip30/requests/${encodeURIComponent(created.id)}`,
       {
         method: 'GET',
-        headers: { 'X-Daedalus-Request': '1' },
+        headers: {
+          'X-Daedalus-Request': '1',
+          ...(pollToken ? { 'X-CIP30-Poll-Token': pollToken } : {}),
+          ...(grantTokens.get(request.dAppOrigin)
+            ? { 'X-CIP30-Grant-Token': grantTokens.get(request.dAppOrigin) as string }
+            : {}),
+        },
         credentials: 'same-origin',
       }
     );
     // A failed detail fetch is a transport failure, never an approval:
     // report it and let the RPC layer surface InternalError.
-    if (!detailRes.ok) throw internalError('Could not read the approval result');
+    if (!detailRes.ok) {
+      if (detailRes.status === 401 || detailRes.status === 403) {
+        grantTokens.delete(request.dAppOrigin);
+      }
+      throw internalError('Could not read the approval result');
+    }
     const detail = (await detailRes.json().catch(() => ({}))) as Record<
       string,
       unknown
     >;
+    captureGrant(request.dAppOrigin, detail);
     if (detail.status === 'approved') {
       results.set(String(request.id), detail.result);
       return true;

@@ -117,16 +117,53 @@ export type Cip30ApprovalDeps = {
   signer?: Cip30Signer;
   timeoutMs?: number;
   onResolved?: (resolution: Cip30Resolution) => void;
+  /**
+   * Trusted-embedding/programmatic spending passphrase for hot-wallet
+   * signing approvals, used only when the modal's passphrase field is
+   * empty. Never persisted to storage or logged.
+   */
+  passphrase?: string;
 };
 
 export type Cip30ApprovalHandle = {
   element: HTMLDivElement;
   /** Promise settling with the posted resolution (approved/rejected). */
   done: Promise<Cip30Resolution>;
-  approve: () => Promise<void>;
+  /**
+   * Approve (signing hot-wallet requests first). An explicit passphrase
+   * argument applies to this call only and is never retained.
+   */
+  // eslint-disable-next-line no-unused-vars
+  approve: (passphrase?: string) => Promise<void>;
   reject: (reason?: string) => Promise<void>;
   dispose: () => void;
 };
+
+/**
+ * Hot-wallet signing approvals (vault) need the wallet spending passphrase
+ * in the resolve body so the appliance can unlock the vault witness.
+ * Hardware approvals route through the device and never carry one.
+ * True for signTx/signData/cip95.signData when the transport is not
+ * hardware — `vault`, a `hot` deviceKind spelling, or no device at all.
+ */
+export function requiresSpendingPassphrase(request: {
+  method: string;
+  signingTransport?: string;
+  deviceKind?: string | null;
+}): boolean {
+  if (
+    request.method !== 'signTx' &&
+    request.method !== 'signData' &&
+    request.method !== 'cip95.signData'
+  ) {
+    return false;
+  }
+  if (isHardwareTransport(request.signingTransport)) return false;
+  if (request.deviceKind === 'ledger' || request.deviceKind === 'trezor') {
+    return false;
+  }
+  return true;
+}
 
 export function parseApprovalRequestId(search: string): string | null {
   try {
@@ -538,6 +575,38 @@ export function renderCip30ApprovalModal(
   transportEl.dataset.testid = 'cip30-transport';
   transportEl.style.cssText = 'margin:0 0 16px;color:#c6d4ee;';
 
+  // Hot-wallet (vault) signing needs the wallet spending passphrase in
+  // the resolve body so the appliance can unlock the vault witness.
+  // Hardware approvals sign on the device and never see this field.
+  // The value lives only in the DOM input until submit: never persisted
+  // to storage or logged, and cleared immediately after it is read.
+  let passphraseInput: HTMLInputElement | null = null;
+  let passphraseWrap: HTMLDivElement | null = null;
+  if (requiresSpendingPassphrase(request)) {
+    passphraseWrap = el('div');
+    passphraseWrap.style.cssText = 'margin:0 0 14px;';
+    const passphraseLabel = el(
+      'label',
+      'Wallet spending passphrase (hot wallet)'
+    );
+    passphraseLabel.htmlFor = `${CIP30_APPROVAL_MODAL_ID}-passphrase`;
+    passphraseLabel.style.cssText =
+      'display:block;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#8ea3c8;margin-bottom:6px;';
+    passphraseInput = document.createElement('input');
+    passphraseInput.id = `${CIP30_APPROVAL_MODAL_ID}-passphrase`;
+    passphraseInput.type = 'password';
+    passphraseInput.autocomplete = 'off';
+    passphraseInput.dataset.testid = 'cip30-passphrase';
+    passphraseInput.style.cssText =
+      'width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;' +
+      'border:1px solid #2c3550;background:#0f1320;color:#fff;font-size:14px;';
+    passphraseWrap.appendChild(passphraseLabel);
+    passphraseWrap.appendChild(passphraseInput);
+  }
+  const clearPassphraseInput = (): void => {
+    if (passphraseInput) passphraseInput.value = '';
+  };
+
   const status = el('p');
   status.dataset.testid = 'cip30-status';
   status.style.cssText = 'display:none;margin:0 0 12px;font-size:13px;';
@@ -572,6 +641,7 @@ export function renderCip30ApprovalModal(
   const finish = (resolution: Cip30Resolution) => {
     if (settled) return;
     settled = true;
+    clearPassphraseInput();
     if (timer !== undefined) window.clearTimeout(timer);
     activeApprovalIds.delete(request.id);
     root.remove();
@@ -581,6 +651,7 @@ export function renderCip30ApprovalModal(
 
   const reject = async (reason = 'User declined'): Promise<void> => {
     if (settled || posting) return;
+    clearPassphraseInput();
     posting = true;
     setButtonsEnabled(false);
     const resolution: Cip30Resolution = { decision: 'rejected', reason };
@@ -598,12 +669,27 @@ export function renderCip30ApprovalModal(
     finish(resolution);
   };
 
-  const approve = async (): Promise<void> => {
+  const approve = async (passphraseArg?: string): Promise<void> => {
     if (settled || signing || posting) return;
     if (blockedReason !== null) {
       // A blocked request can never be approved, programmatically or by click.
       setStatus(`Approval is disabled: ${blockedReason}.`, true);
       return;
+    }
+    // Hot-wallet signing: read the passphrase, clear the field at once,
+    // and fail closed (no signer call, no resolve POST) when it is missing.
+    let passphrase: string | undefined;
+    if (requiresSpendingPassphrase(request)) {
+      const typed = passphraseInput ? passphraseInput.value : '';
+      passphrase = typed || passphraseArg || deps.passphrase || undefined;
+      clearPassphraseInput();
+      if (!passphrase) {
+        setStatus(
+          'Enter the wallet spending passphrase to sign with this hot wallet.',
+          true
+        );
+        return;
+      }
     }
     setButtonsEnabled(false);
     signing = true;
@@ -634,9 +720,12 @@ export function renderCip30ApprovalModal(
       setButtonsEnabled(true);
       return;
     }
-    const resolution: Cip30Resolution = { decision: 'approved', witness };
+    const resolution: Cip30Resolution = passphrase
+      ? { decision: 'approved', witness, passphrase }
+      : { decision: 'approved', witness };
     try {
       await resolveCip30Request(request.id, resolution, fetchFn);
+      passphrase = undefined;
     } catch (err) {
       setStatus(
         err instanceof Error ? err.message : 'Failed to post approval.',
@@ -662,6 +751,7 @@ export function renderCip30ApprovalModal(
   }, timeoutMs);
 
   const dispose = () => {
+    clearPassphraseInput();
     if (timer !== undefined) window.clearTimeout(timer);
     activeApprovalIds.delete(request.id);
     root.remove();
@@ -691,6 +781,7 @@ export function renderCip30ApprovalModal(
   if (payloadDetails) card.appendChild(payloadDetails);
   card.appendChild(walletEl);
   card.appendChild(transportEl);
+  if (passphraseWrap) card.appendChild(passphraseWrap);
   card.appendChild(status);
   card.appendChild(actions);
   root.appendChild(card);

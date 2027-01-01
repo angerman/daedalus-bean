@@ -167,12 +167,15 @@ let
         "--require-auth --secure-cookies"
         "--network ${net}"
         "--magic ${toString magics.${net}}"
-        "--node-socket /run/cardano-bean-${net}/node.socket"
-        "--node-status-file /run/cardano-bean-${net}/status.json"
+        # Boot mode (P1-4): --mode light-kalxas starts bean-wallet serve
+        # against the Kalxas read proxy with no local node; only a
+        # full-node boot passes the local N2C socket + status file.
+        "--mode ${cfg.defaultMode}"
+        (lib.optionalString fullNodeBoot "--node-socket /run/cardano-bean-${net}/node.socket")
+        (lib.optionalString fullNodeBoot "--node-status-file /run/cardano-bean-${net}/status.json")
         "--vault-dir /var/lib/bean-wallet/${net}"
-        # ServeConfig.parse accepts --kalxas-urls (network=url,...); the
-        # non-existent --mode/--kalxas-base flags used to crash the wallet
-        # at startup with "unknown serve flag" (P1-3).
+        # ServeConfig.parse accepts --kalxas-urls (network=url,...);
+        # there is still no --kalxas-base flag.
         "--kalxas-urls ${kalxasUrlsFlag}"
         (if net == "mainnet" then "--no-hot-wallets" else "--allow-hot-wallets")
         "--ota-status-file ${cfg.otaStatusFile}"

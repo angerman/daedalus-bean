@@ -373,17 +373,14 @@ describe('NetworkSwitcher DOM', () => {
     expect(document.getElementById(SWITCHER_ID)).toBeNull();
   });
 
-  it('shows the light-mode Kalxas tip from the env-advertised base', async () => {
+  it('shows the light-mode Kalxas tip via the same-origin appliance proxy', async () => {
     setEnv({
       authenticated: true,
       network: 'quantum-dingo',
       defaultMode: 'light-kalxas',
-      networks: {
-        'quantum-dingo': { kalxasBase: 'http://127.0.0.1:9/api/v1' },
-      },
     });
     global.fetch = jest.fn(async (url: string) => {
-      if (String(url).endsWith('/block/latest')) {
+      if (String(url) === '/api/network/kalxas-tip') {
         return jsonResponse({ slot: 424242, block_no: 777 });
       }
       return jsonResponse({ ok: true });
@@ -396,10 +393,13 @@ describe('NetworkSwitcher DOM', () => {
     expect(tip?.textContent).toContain('slot 424242');
     expect(tip?.textContent).toContain('block 777');
     expect(tip?.textContent).toContain('synced 100%');
-    expect(global.fetch).toHaveBeenCalledWith(
-      'http://127.0.0.1:9/api/v1/block/latest',
-      expect.objectContaining({ credentials: 'omit' })
-    );
+    // CSP-safe: same-origin proxy only, never a cross-origin Kalxas fetch.
+    expect(global.fetch).toHaveBeenCalledWith('/api/network/kalxas-tip', {
+      credentials: 'include',
+      headers: { Accept: 'application/json', 'X-Daedalus-Request': '1' },
+    });
+    const urls = (global.fetch as unknown as jest.Mock).mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.includes('kalxas.rest') || u.includes('/block/latest'))).toBe(false);
   });
 
   it('mounting twice is idempotent', () => {

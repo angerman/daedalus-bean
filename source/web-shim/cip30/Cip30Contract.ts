@@ -513,7 +513,18 @@ export function parseDeviceKind(raw: unknown): Cip30DeviceKind | null {
 }
 
 export type Cip30Resolution =
-  | { decision: 'approved'; witness?: unknown; result?: unknown }
+  | {
+      decision: 'approved';
+      witness?: unknown;
+      result?: unknown;
+      /**
+       * Spending passphrase for a HOT (vault) wallet signing approval
+       * (signTx/signData/cip95.signData): the appliance needs it in the
+       * resolve body to unlock the vault witness. Hardware approvals never
+       * carry one. Never persisted or logged client-side.
+       */
+      passphrase?: string;
+    }
   | { decision: 'rejected'; reason?: string };
 
 export function summaryFromRequest(

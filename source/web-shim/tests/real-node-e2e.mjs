@@ -1246,13 +1246,25 @@ async function main() {
       const item = items.find((r) => r.method === method && r.origin === DAPP_ORIGIN) || items.find((r) => r.method === method);
       return item || null;
     }, 500);
-    const ap = await api.call('POST', '/api/cip30/approve', { id: pending.id, requestId: pending.id });
+    // Hot-wallet signing approvals must carry the spending passphrase;
+    // enable/submitTx approvals do not unlock a vault witness.
+    const signing = ['signTx', 'signData', 'cip95.signData'].includes(method);
+    const ap = await api.call('POST', '/api/cip30/approve', {
+      id: pending.id,
+      requestId: pending.id,
+      ...(signing ? { passphrase: PASSPHRASE } : {}),
+    });
     return ap;
   };
   const enablePromise = dappApi.call('POST', '/api/cip30/enable', {}, { headers: cipHeaders });
   const enableApprove = await approveNext('enable');
   const enabled = await enablePromise;
   check('c8', 'CIP-30 enable approved by the operator session', enabled.status === 200 && enabled.json?.result?.enabled === true, `approve=${enableApprove.status} enable=${enabled.status}`);
+  // The appliance issues a revocable grant at enable time; every later
+  // (cookie-less) dApp call must present it.
+  const grantToken = enabled.json?.grantToken || enabled.json?.result?.grantToken || '';
+  check('c8g', 'CIP-30 enable returns a grantToken', enabled.status === 200 && Boolean(grantToken), `status=${enabled.status}`);
+  if (grantToken) cipHeaders['X-CIP30-Grant-Token'] = grantToken;
   const cipUtxos = await dappApi.call('POST', '/api/cip30/getUtxos', { walletId }, { headers: cipHeaders });
   if (funded) {
     const list = Array.isArray(cipUtxos.json?.result) ? cipUtxos.json.result : [];
@@ -1264,6 +1276,23 @@ async function main() {
     const nodeNow = await nodeView(addrList);
     check('c9', 'CIP-30 getUtxos (CBOR) == node GetUTxOByAddress for the wallet', decoded.length === nodeNow.length && decoded.map(utxoKey).join() === nodeNow.map(utxoKey).join(), `cip30=${decoded.map(utxoKey).join(', ')} node=${nodeNow.map(utxoKey).join(', ')}`);
   } else check('c9', 'CIP-30 getUtxos answers null for an empty wallet', cipUtxos.status === 200 && cipUtxos.json?.result === null, truncate(cipUtxos.text, 200));
+
+  // Negative: a spoofed origin header alone (no grant, no operator cookie)
+  // must not unlock CIP-30 reads.
+  {
+    const spoofOrigin = 'https://spoofed-real-node-e2e.dapp.test';
+    const res = await fetch(`${base}/api/cip30/getBalance`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Daedalus-Request': '1',
+        'X-CIP30-DApp-Origin': spoofOrigin,
+      },
+      body: '{}',
+    });
+    const text = await res.text();
+    check('c9n', 'spoofed X-CIP30-DApp-Origin without grantToken/cookie is rejected (401/403)', res.status === 401 || res.status === 403, `status=${res.status} body=${truncate(text, 160)}`);
+  }
 
   // ---- (c) a known-funded, many-UTxO Preview address from live blocks -------------------
   const candidates = new Map(); // bech32 -> count seen in outputs

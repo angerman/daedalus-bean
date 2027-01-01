@@ -7,6 +7,7 @@
  *  - P1-5   peer disconnect rejects every unfinished appliance request
  *  - P1-10  queued approvals, rejected on render failure, expiresAt deadlines
  *  - P1-11  non-structured appliance failures default to InternalError
+ *  - P1-3   hot-wallet signing approvals supply the spending passphrase
  */
 import * as CSL from '@emurgo/cardano-serialization-lib-nodejs';
 import { bech32 } from 'bech32';
@@ -165,6 +166,14 @@ function approveButton(): HTMLButtonElement {
   return document.querySelector(
     '[data-testid="cip30-approve"]'
   ) as HTMLButtonElement;
+}
+
+/** Hot-wallet (vault) signing approvals must supply the spending passphrase. */
+function fillSpendingPassphrase(value = 'test-spending-passphrase'): void {
+  const input = document.querySelector<HTMLInputElement>(
+    '[data-testid="cip30-passphrase"]'
+  );
+  if (input) input.value = value;
 }
 
 async function flush(): Promise<void> {
@@ -539,6 +548,7 @@ describe('P1-10 approval deadlines follow the appliance expiry', () => {
         signer: () => new Promise(() => undefined), // hardware confirmation never completes
       }
     );
+    fillSpendingPassphrase();
     approveButton().click();
     await flush();
     jest.advanceTimersByTime(60000);
@@ -702,12 +712,14 @@ describe('CIP-45 appliance lifecycle', () => {
     expect(
       document.querySelectorAll(`#${CIP30_APPROVAL_MODAL_ID}`)
     ).toHaveLength(1);
+    fillSpendingPassphrase();
     approveButton().click();
     expect(await first).toMatchObject({ id: 's1', result: { enabled: true } });
     await waitModal();
     expect(
       fake.calls.filter((c) => c === 'POST /api/cip30/requests')
     ).toHaveLength(2);
+    fillSpendingPassphrase();
     approveButton().click();
     expect(await second).toMatchObject({ id: 's2', result: { enabled: true } });
     expect(fake.statusById).toEqual({

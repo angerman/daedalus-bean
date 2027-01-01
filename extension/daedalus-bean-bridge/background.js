@@ -1,7 +1,11 @@
 /* Daedalus Bean — background service worker (zero-key relay).
  *
  * Stores ONLY (a) the appliance HTTPS origin and (b) per-dApp-origin
- * approvals in chrome.storage.local. It holds no wallet material of any
+ * approvals in chrome.storage.local. Revocable CIP-30 grant tokens issued
+ * by the appliance at enable() time live per (origin, network) in memory
+ * and chrome.storage.session ONLY — never chrome.storage.local or
+ * localStorage — and are sent as X-CIP30-Grant-Token on subsequent
+ * appliance calls (cleared on 401/403). It holds no wallet material of any
  * kind and cannot sign: read calls proxy to the appliance, and signing or
  * submission calls open the appliance's origin-bound approval page
  * (/cip30/approve?req=<id>), where a human approves with a hardware wallet
@@ -30,6 +34,10 @@
   /* Extensions this bridge can carry end to end (appliance + web-shim + backend). */
   var SUPPORTED_EXTENSIONS = [{ cip: 95 }];
   var STORAGE_ENABLED_EXTENSIONS = 'daedalusBean.enabledExtensions';
+
+  /* Revocable appliance grant tokens: session storage only (see header). */
+  var STORAGE_GRANT_TOKENS = 'daedalusBean.cip30GrantTokens';
+  var grantTokensMemory = {};
 
   var APPROVAL_TIMEOUT_MS =
     typeof globalThis !== 'undefined' && globalThis.__DB_TIMEOUT_MS__ ? globalThis.__DB_TIMEOUT_MS__ : 180000;
@@ -123,6 +131,124 @@
     });
   }
 
+  function grantTokenKey(origin, network) {
+    return origin + '|' + (network === undefined || network === null ? '' : String(network));
+  }
+
+  function sessionStorageAvailable() {
+    return typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session &&
+      typeof chrome.storage.session.get === 'function' &&
+      typeof chrome.storage.session.set === 'function';
+  }
+
+  function sessionGet(keys) {
+    return new Promise(function (resolve) {
+      if (!sessionStorageAvailable()) { resolve({}); return; }
+      try {
+        var maybePromise = chrome.storage.session.get(keys, function (items) { resolve(items || {}); });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(function (items) { resolve(items || {}); }, function () { resolve({}); });
+        }
+      } catch (err) { resolve({}); }
+    });
+  }
+
+  function sessionSet(values) {
+    return new Promise(function (resolve) {
+      if (!sessionStorageAvailable()) { resolve(); return; }
+      try {
+        var maybePromise = chrome.storage.session.set(values, function () { resolve(); });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(function () { resolve(); }, function () { resolve(); });
+        }
+      } catch (err) { resolve(); }
+    });
+  }
+
+  function persistGrantTokens() {
+    var snapshot = {};
+    Object.keys(grantTokensMemory).forEach(function (key) { snapshot[key] = grantTokensMemory[key]; });
+    var values = {};
+    values[STORAGE_GRANT_TOKENS] = snapshot;
+    return sessionSet(values);
+  }
+
+  async function getGrantToken(origin, network) {
+    var specific = grantTokenKey(origin, network);
+    if (grantTokensMemory[specific]) return grantTokensMemory[specific];
+    if (sessionStorageAvailable()) {
+      var items = await sessionGet([STORAGE_GRANT_TOKENS]);
+      var stored = items[STORAGE_GRANT_TOKENS];
+      if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+        Object.keys(stored).forEach(function (key) {
+          if (typeof stored[key] === 'string' && stored[key] && !grantTokensMemory[key]) {
+            grantTokensMemory[key] = stored[key];
+          }
+        });
+      }
+    }
+    if (grantTokensMemory[specific]) return grantTokensMemory[specific];
+    /* Fallback: a grant captured before the network was known (enable). */
+    return grantTokensMemory[grantTokenKey(origin)] || null;
+  }
+
+  async function setGrantToken(origin, network, token) {
+    if (typeof token !== 'string' || !token) return;
+    grantTokensMemory[grantTokenKey(origin, network)] = token;
+    await persistGrantTokens();
+  }
+
+  async function clearGrantToken(origin, network) {
+    delete grantTokensMemory[grantTokenKey(origin, network)];
+    delete grantTokensMemory[grantTokenKey(origin)];
+    await persistGrantTokens();
+  }
+
+  async function clearGrantTokensForOrigin(origin) {
+    Object.keys(grantTokensMemory).forEach(function (key) {
+      if (key.indexOf(origin + '|') === 0) delete grantTokensMemory[key];
+    });
+    await persistGrantTokens();
+  }
+
+  async function clearAllGrantTokens() {
+    Object.keys(grantTokensMemory).forEach(function (key) { delete grantTokensMemory[key]; });
+    await persistGrantTokens();
+  }
+
+  /* Re-key a pre-network grant under its (origin, network) key once known. */
+  async function promoteGrantToken(origin, network) {
+    var fallback = grantTokenKey(origin);
+    if (grantTokensMemory[fallback]) {
+      grantTokensMemory[grantTokenKey(origin, network)] = grantTokensMemory[fallback];
+      delete grantTokensMemory[fallback];
+      await persistGrantTokens();
+    }
+  }
+
+  /* Tokens ride the JSON body: top level, under `result`, or under
+   * `request` (the appliance repeats request fields there). */
+  function extractToken(body, field) {
+    if (!body || typeof body !== 'object') return null;
+    var candidates = [
+      body[field],
+      body.result && body.result[field],
+      body.request && body.request[field],
+      body.request && body.request.result && body.request.result[field]
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      if (typeof candidates[i] === 'string' && candidates[i]) return candidates[i];
+    }
+    return null;
+  }
+
+  async function captureGrantToken(body, origin, network) {
+    if (!origin) return null;
+    var token = extractToken(body, 'grantToken');
+    if (token) await setGrantToken(origin, network, token);
+    return token;
+  }
+
   function getApplianceOrigin() {
     return storageGet([STORAGE_APPLIANCE_ORIGIN, STORAGE_ALLOW_LOCALHOST]).then(function (items) {
       var origin = items[STORAGE_APPLIANCE_ORIGIN];
@@ -173,6 +299,8 @@
   async function applianceFetch(path, options) {
     var headers = { 'X-Daedalus-Request': '1', Accept: 'application/json' };
     if (options.dAppOrigin) headers['X-CIP30-DApp-Origin'] = options.dAppOrigin;
+    if (options.grantToken) headers['X-CIP30-Grant-Token'] = options.grantToken;
+    if (options.pollToken) headers['X-CIP30-Poll-Token'] = options.pollToken;
     var init = { method: options.method || 'GET', headers: headers, credentials: 'include' };
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -185,10 +313,23 @@
     } catch (err) {
       throw internalError('Appliance did not return a readable response');
     }
-    if (!response.ok) throw wireError(body, 'Appliance request failed (' + response.status + ')');
+    if (!response.ok) {
+      var failure = wireError(body, 'Appliance request failed (' + response.status + ')');
+      /* Non-enumerable: the HTTP status must not leak into the CIP-30 error
+       * envelope delivered to the dApp. */
+      Object.defineProperty(failure, 'status', { value: response.status, enumerable: false });
+      /* Invalid/revoked grant: drop the cached token so the next enable()
+       * approval issues a fresh one instead of replaying a dead grant. */
+      if ((response.status === 401 || response.status === 403) &&
+          options.grantToken && options.dAppOrigin) {
+        await clearGrantToken(options.dAppOrigin, options.network);
+      }
+      throw failure;
+    }
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw internalError('Malformed appliance response');
     }
+    await captureGrantToken(body, options.dAppOrigin, options.network);
     return body;
   }
 
@@ -291,21 +432,29 @@
     });
   }
 
-  async function requestApproval(method, params, dAppOrigin, applianceOrigin) {
+  async function requestApproval(method, params, dAppOrigin, applianceOrigin, approvalOptions) {
+    var network = approvalOptions && approvalOptions.network;
+    var grantToken = await getGrantToken(dAppOrigin, network);
     var created = await applianceFetch('/api/cip30/requests', {
       method: 'POST',
       applianceOrigin: applianceOrigin,
       dAppOrigin: dAppOrigin,
+      grantToken: grantToken,
+      network: network,
       body: { method: method, dAppOrigin: dAppOrigin, params: params }
     });
     var id = created.id || created.requestId;
     if (typeof id !== 'string' || !id) throw internalError('Missing approval request id');
+    var pollToken = extractToken(created, 'pollToken');
     await openApprovalWindow(applianceOrigin + '/cip30/approve?req=' + encodeURIComponent(id));
     var deadline = Date.now() + APPROVAL_TIMEOUT_MS;
     while (Date.now() < deadline) {
       var body = await applianceFetch('/api/cip30/requests/' + encodeURIComponent(id), {
         applianceOrigin: applianceOrigin,
-        dAppOrigin: dAppOrigin
+        dAppOrigin: dAppOrigin,
+        grantToken: grantToken || (await getGrantToken(dAppOrigin, network)),
+        pollToken: pollToken,
+        network: network
       });
       switch (body.status) {
         case 'approved': return checkedResult(method, body.result);
@@ -342,11 +491,15 @@
     }
 
     return getApplianceOrigin().then(async function (applianceOrigin) {
+      var knownNetwork;
       async function rpc(name, args) {
+        var grantToken = await getGrantToken(dAppOrigin, knownNetwork);
         var body = await applianceFetch('/api/cip30/' + name, {
           method: 'POST',
           applianceOrigin: applianceOrigin,
           dAppOrigin: dAppOrigin,
+          grantToken: grantToken,
+          network: knownNetwork,
           body: args
         });
         return checkedResult(name, body.result);
@@ -378,6 +531,8 @@
       // identifiers in memory. It survives worker restarts without storing
       // wallet addresses in extension storage. Address order is immaterial.
       var network = await rpc('getNetworkId', {});
+      knownNetwork = network;
+      await promoteGrantToken(dAppOrigin, network);
       var rewards = await rpc('getRewardAddresses', {});
       var context = JSON.stringify([network, rewards.slice().sort()]);
       if (method === 'enable') {
@@ -390,7 +545,7 @@
       if (method === 'getNetworkId') return network;
       if (method === 'getRewardAddresses') return rewards;
       if (SIGNING_METHODS.indexOf(method) !== -1) {
-        return requestApproval(method, params, dAppOrigin, applianceOrigin);
+        return requestApproval(method, params, dAppOrigin, applianceOrigin, { network: network });
       }
       return rpc(method, params);
     });
@@ -415,11 +570,14 @@
       values[STORAGE_APPLIANCE_ORIGIN] = origin;
       values[STORAGE_ALLOW_LOCALHOST] = Boolean(message.allowLocalhostDev);
       return storageGet([STORAGE_APPLIANCE_ORIGIN]).then(function (stored) {
-        if (stored[STORAGE_APPLIANCE_ORIGIN] !== origin) {
+        var applianceChanged = stored[STORAGE_APPLIANCE_ORIGIN] !== origin;
+        if (applianceChanged) {
           values[STORAGE_APPROVED_ORIGINS] = [];
           values[STORAGE_ENABLED_EXTENSIONS] = {};
         }
-        return storageSet(values).then(function () { return { applianceOrigin: origin }; });
+        return storageSet(values).then(function () {
+          return applianceChanged ? clearAllGrantTokens() : null;
+        }).then(function () { return { applianceOrigin: origin }; });
       });
     }
     if (message.type === 'TEST_CONNECTION') {
@@ -437,6 +595,8 @@
       var target = validateDAppOrigin(message.origin);
       return revokeOrigin(target).then(function () {
         return setEnabledExtensions(target, []);
+      }).then(function () {
+        return clearGrantTokensForOrigin(target);
       }).then(function () { return { revoked: target }; });
     }
     return Promise.reject(invalidRequest('Unknown message type'));
@@ -478,6 +638,10 @@
     internalError: internalError,
     accountChanged: accountChanged,
     negotiateExtensions: negotiateExtensions,
+    extractToken: extractToken,
+    getGrantToken: getGrantToken,
+    clearGrantToken: clearGrantToken,
+    GRANT_TOKEN_STORAGE_KEY: STORAGE_GRANT_TOKENS,
     handleCip30Request: handleCip30Request,
     handlePopupMessage: handlePopupMessage
   };

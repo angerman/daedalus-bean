@@ -254,24 +254,32 @@ test('isEnabled() resolves false when the background does not confirm approval',
 
 function loadBackground({ timeoutMs = 5000, pollMs = 5 } = {}) {
   const store = new Map();
+  const sessionStore = new Map();
   const listeners = [];
   const windowsCreated = [];
   const fetchCalls = [];
   let fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({}) });
 
+  const area = (backing) => ({
+    get: (keys, cb) => {
+      const out = {};
+      for (const key of [].concat(keys)) if (backing.has(key)) out[key] = backing.get(key);
+      queueMicrotask(() => cb(out));
+    },
+    set: (values, cb) => {
+      for (const [k, v] of Object.entries(values)) backing.set(k, v);
+      if (cb) queueMicrotask(cb);
+    },
+    remove: (keys, cb) => {
+      for (const key of [].concat(keys)) backing.delete(key);
+      if (cb) queueMicrotask(cb);
+    },
+  });
+
   const chrome = {
     storage: {
-      local: {
-        get: (keys, cb) => {
-          const out = {};
-          for (const key of [].concat(keys)) if (store.has(key)) out[key] = store.get(key);
-          queueMicrotask(() => cb(out));
-        },
-        set: (values, cb) => {
-          for (const [k, v] of Object.entries(values)) store.set(k, v);
-          if (cb) queueMicrotask(cb);
-        },
-      },
+      local: area(store),
+      session: area(sessionStore),
     },
     runtime: {
       onMessage: { addListener: (fn) => listeners.push(fn) },
@@ -305,6 +313,7 @@ function loadBackground({ timeoutMs = 5000, pollMs = 5 } = {}) {
   return {
     api,
     store,
+    sessionStore,
     windowsCreated,
     fetchCalls,
     sendMessage,
@@ -662,4 +671,79 @@ test('changing appliances clears old grants and negotiated extensions', async ()
   assert.equal((await rpc('isEnabled')).result.enabled, false);
   assert.equal((await rpc('getExtensions')).error.code, -3);
   assert.equal(bg.store.get('daedalusBean.enabledExtensions')[DAPP], undefined);
+});
+
+test('enable grantToken is kept in session storage only and sent on later RPC calls', async () => {
+  const bg = loadBackground({ timeoutMs: 5000, pollMs: 5 });
+  bg.seed({ [APPLIANCE_KEYS.origin]: 'https://bean.local', [APPLIANCE_KEYS.approved]: [] });
+  let polls = 0;
+  bg.setFetch(withAccount(async (url, init) => {
+    if (String(url).endsWith('/api/cip30/requests') && init && init.method === 'POST') {
+      return { ok: true, status: 201, json: async () => ({ id: 'req-grant', pollToken: 'poll-1' }) };
+    }
+    if (String(url).includes('/api/cip30/requests/')) {
+      polls += 1;
+      return { ok: true, status: 200, json: async () => ({
+        status: polls < 2 ? 'pending' : 'approved',
+        result: { enabled: true, extensions: [] },
+        grantToken: 'grant-1',
+      }) };
+    }
+    if (String(url).endsWith('/enable')) return ok({ enabled: true, extensions: [] });
+    return ok('ab');
+  }));
+  const enabled = await bg.api.handleCip30Request(
+    { method: 'enable', params: {}, dAppOrigin: DAPP },
+    { tab: { url: DAPP + '/' } }
+  );
+  assert.equal(enabled.enabled, true);
+  // Polling carried the poll token captured at request creation.
+  const pollCall = bg.fetchCalls.find(([url]) => String(url).includes('/api/cip30/requests/req-grant'));
+  assert.ok(pollCall, 'approval was polled');
+  assert.equal(pollCall[1].headers['X-CIP30-Poll-Token'], 'poll-1');
+  // The grant token from the approved enable poll is in session storage
+  // under the (origin, network) key — and nowhere in local storage.
+  const grantKey = bg.api.GRANT_TOKEN_STORAGE_KEY;
+  assert.equal(bg.sessionStore.get(grantKey)[`${DAPP}|0`], 'grant-1');
+  assert.ok(![...bg.store.values()].some((v) => JSON.stringify(v).includes('grant-1')));
+  assert.equal(await bg.api.getGrantToken(DAPP, 0), 'grant-1');
+
+  // A subsequent read (with the account context from enable) sends the grant.
+  bg.fetchCalls.length = 0;
+  bg.setFetch(withAccount(async (url) => {
+    if (String(url).endsWith('/getBalance')) return ok('1a002dc6c0');
+    return ok('ab');
+  }));
+  const balance = await bg.api.handleCip30Request(
+    { method: 'getBalance', accountContext: enabled.accountContext, params: {}, dAppOrigin: DAPP },
+    { tab: { url: DAPP + '/' } }
+  );
+  assert.equal(balance, '1a002dc6c0');
+  const balanceCall = bg.fetchCalls.find(([url]) => String(url).endsWith('/api/cip30/getBalance'));
+  assert.equal(balanceCall[1].headers['X-CIP30-Grant-Token'], 'grant-1');
+});
+
+test('a 401 on a later call clears the cached grant token for that origin', async () => {
+  const { bg, rpc } = connectedBackground();
+  bg.setFetch(withAccount(async (url) => {
+    if (String(url).endsWith('/enable')) {
+      return { ok: true, status: 200, json: async () => ({ result: { enabled: true, extensions: [] }, grantToken: 'grant-dead' }) };
+    }
+    return ok('ab');
+  }));
+  const fresh = await rpc('enable');
+  assert.equal(fresh.ok, true);
+  assert.equal(await bg.api.getGrantToken(DAPP, 0), 'grant-dead');
+
+  bg.setFetch(withAccount(async (url) => {
+    if (String(url).endsWith('/getBalance')) {
+      return { ok: false, status: 401, json: async () => ({ error: { kind: 'APIError', code: -3, info: 'grant revoked' } }) };
+    }
+    return ok('ab');
+  }));
+  const denied = await rpc('getBalance', {}, fresh.result.accountContext);
+  assert.equal(denied.ok, false);
+  assert.equal(await bg.api.getGrantToken(DAPP, 0), null);
+  const tokens = bg.sessionStore.get(bg.api.GRANT_TOKEN_STORAGE_KEY) || {};
+  assert.ok(!Object.values(tokens).includes('grant-dead'));
 });

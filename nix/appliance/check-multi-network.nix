@@ -84,12 +84,17 @@ let
     (has "--no-hot-wallets" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
     (has "--allow-hot-wallets" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
     (has "index.kalxas.com/qd-scan/api/v1" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
-    # ServeConfig.parse accepts --kalxas-urls (network=url,...); the wallet
-    # must never be started with the non-existent --mode/--kalxas-base flags.
+    # ServeConfig.parse accepts --kalxas-urls (network=url,...) and, with
+    # the P1-4 wire contract, --mode; there is still no --kalxas-base flag.
     (has "--kalxas-urls mainnet=https://mainnet.kalxas.rest/api/v1,preprod=https://preprod.kalxas.rest/api/v1,preview=https://preview.kalxas.rest/api/v1,quantum-dingo=https://index.kalxas.com/qd-scan/api/v1"
       (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
-    (!has "--mode " (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (has "--mode light-kalxas" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
     (!has "--kalxas-base" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    # Light-kalxas boot passes NO local node socket/status (P1-4): the
+    # wallet must start in light mode without a cardano-bean unit.
+    (!has "--node-socket" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (!has "--node-status-file" (servicesOf cfgA).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (!has "--node-socket" (servicesOf cfgA).bean-wallet-quantum-dingo.serviceConfig.ExecStart)
     # Light-kalxas boots no local nodes (P1-4): node units exist but are
     # not wanted at boot, and the wallet does not order on them.
     (((servicesOf cfgA).cardano-bean-mainnet.wantedBy or [ ]) == [ ])
@@ -124,9 +129,13 @@ let
     (has "/var/lib/cardano-bean/mainnet" tmpB)
     (!has "/var/lib/cardano-bean/preprod" tmpB)
     # Full-node boot: node unit wanted at boot, wallet orders on it (P1-4),
-    # and the shared kalxas-urls map is still passed (parser-accepted).
+    # the local N2C socket + status file are passed, and the shared
+    # kalxas-urls map is still passed (parser-accepted).
     (lib.elem "multi-user.target" ((servicesOf cfgB).cardano-bean-mainnet.wantedBy or [ ]))
     (lib.elem "cardano-bean-mainnet.service" ((servicesOf cfgB).bean-wallet-mainnet.wants or [ ]))
+    (has "--mode full-node" (servicesOf cfgB).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (has "--node-socket /run/cardano-bean-mainnet/node.socket" (servicesOf cfgB).bean-wallet-mainnet.serviceConfig.ExecStart)
+    (has "--node-status-file /run/cardano-bean-mainnet/status.json" (servicesOf cfgB).bean-wallet-mainnet.serviceConfig.ExecStart)
     (has "--kalxas-urls mainnet=" (servicesOf cfgB).bean-wallet-mainnet.serviceConfig.ExecStart)
   ];
 in
