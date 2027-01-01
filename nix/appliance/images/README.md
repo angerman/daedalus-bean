@@ -10,9 +10,11 @@ export CARDANO_BEAN_DIST="$HOME/Projects/iohk/cardano-bean/node-app/build/instal
 nix build --impure .#images.rockpi4b   # or rpi4 / rpi5 / rock5b
 ```
 
-The stock image uses mainnet. Supply a compatible extlinux-capable SPI
-U-Boot on the ROCK Pi 4B before booting. The image does not flash SPI.
-Provision the DATA drive below, including the node snapshot under
+The stock image uses mainnet. The ROCK Pi 4B image carries nixpkgs'
+mainline `ubootRockPi4` (`idbloader.img` at sector 64, `u-boot.itb` at
+sector 16384, first partition at 16 MiB), so a board with an empty SPI
+flash boots the SD card directly; see "ROCK Pi 4B boot firmware" below
+for the SPI-precedence gap. Provision the DATA drive below, including the node snapshot under
 `cardano-bean/snapshot` and a wallet administrator in the
 `bean-wallet` vault. Keep both private and owned by their service users.
 Authentication and secure cookies are mandatory. Mainnet hot wallets
@@ -29,7 +31,8 @@ with your own `extraModules` in place of `off-box.nix`.
 | `scripts/validate-dropkey.py` | Strict drop-key validator/installer (stdlib only). |
 | `scripts/daedalus-ota.py` | Manifest/signature verifier, `--check` / `--apply`, healthcheck probe (stdlib only, pure-Python Ed25519). |
 | `scripts/test_appliance_scripts.py` | `python3 -m unittest` suite for both scripts. |
-| `check-images.nix` | `nix-instantiate --eval --strict` proof all boards evaluate with invariants intact. |
+| `check-images.nix` | `nix-instantiate --eval --strict` proof all boards evaluate with invariants intact (plus the composed light-kalxas image: no node dependency). |
+| `appliance-integration-test.nix` | NixOS VM test: functional node + `common-appliance-image.nix` node with a DATA disk and a real signed OTA apply; `checks.x86_64-linux.appliance-vm-test`. |
 
 ## Zero-SSH + drop-pubkey activation
 
@@ -76,19 +79,51 @@ store. Apply checks `nix-store --verify-path` and compares the signed
 `sha256` to the recursive `nix-hash --type sha256` of that system path.
 The check timer does not download or install a closure.
 
+Both `daedalus-ota-apply` and `daedalus-boot-healthcheck` run
+`<generation>/bin/switch-to-configuration boot` inside
+`ProtectSystem=strict`; `/run/nixos` (its lock directory), `/boot` and
+`/nix/var/nix` are the only writable system paths. If the stage fails
+(bootloader install refused, hash mismatch after the profile switch),
+the profile is pointed back at the booted generation and
+`boot-counter.json` records `stage-failed`; a later `--apply` is then
+accepted again. Only `staged` blocks a second apply. After a successful
+stage the unit runs `services.bean-daedalus-ota.rebootCommand`
+(default `systemctl reboot`; override it to defer the reboot).
+
 State lives on ONE DATA partition mounted at `/var/lib/daedalus-data`
 (ext4, label `DATA`, required mount — an absent partition fails the
 boot closed instead of running stateless on the SD rootfs). The four
 state dirs (`cardano-bean`, `bean-wallet`, `caddy`, `daedalus-ota`) are
 bind-mounted from DATA subdirectories created by
-`daedalus-data-dirs.service`. Provisioning: create a `DATA`-labelled
-ext4 partition on the NVMe/USB drive before first boot; nothing else
-creates it for you.
+`daedalus-data-dirs.service` (ordered after the DATA mount and before
+`local-fs.target`; it deliberately has no `PrivateTmp`, which would add
+an implicit `After=systemd-tmpfiles-setup.service` and an early-boot
+ordering cycle). Provisioning: create a `DATA`-labelled ext4 partition
+on the NVMe/USB drive before first boot; nothing else creates it for you.
 
 There is intentionally no secondary privileged helper path in this
 tree: every root action runs through `daedalus-appliance-helper.py`
 over the pinned AF_UNIX socket, and `test_appliance_helper.py` carries
 a regression guard that fails the suite if such a bypass is ever added.
+
+## ROCK Pi 4B boot firmware
+
+The RK3399 BootROM looks for a loader in SPI NOR first, then eMMC, then
+SD. The image writes mainline U-Boot (`pkgs.ubootRockPi4`, TF-A BL31 —
+nixpkgs marks `arm-trusted-firmware-rk3399` unfree-redistributable for
+its HDCP blob, and `rockpi4b.nix` allows exactly that package) into the
+SD card's first 16 MiB, so a board with an EMPTY or erased SPI flash
+boots this image with no other preparation. A board whose SPI flash
+holds a vendor U-Boot boots that loader instead; it must be
+extlinux-capable (stock Radxa SPI U-Boot is), otherwise erase the SPI
+flash (`flash_erase` from a vendor image, or Radxa's maskrom tool) so the
+SD loader wins. The image never flashes SPI.
+
+Hardware-only qualification, not covered by any evaluation or VM test:
+which loader a given board actually runs, the serial console
+(`ttyS2,1500000`), NVMe detection for the `DATA` label, the
+`FIRMWARE` partition mount, and the 90 s post-boot health budget on
+real RK3399 timing.
 
 ## Verification
 
@@ -97,4 +132,11 @@ python3 -m unittest nix/appliance/images/scripts/test_appliance_scripts.py
 nix-instantiate --eval --strict nix/appliance/images/check-images.nix
 nix-instantiate --eval --strict nix/appliance/check-nixos-module.nix
 ./node_modules/.bin/jest source/web-shim/tests --no-coverage
+# Real boot (Linux builder with KVM): CI runs this as a flake check.
+nix build .#checks.x86_64-linux.appliance-vm-test
+# Same test for an aarch64-linux builder (not the macOS nix-linux-builder:
+# its VirtioFS store rejects copy-then-write derivations such as
+# Caddyfile-formatted and linux-*-modules with "Permission denied"):
+nix build --impure -L --no-link --expr \
+  '(import ./nix/appliance/images/appliance-integration-test.nix { system = "aarch64-linux"; }).test'
 ```

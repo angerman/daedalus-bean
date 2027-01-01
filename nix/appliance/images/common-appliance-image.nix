@@ -9,7 +9,9 @@
 # requires:
 #   services.bean-daedalus.daedalusWebPackage / .beanWalletPackage
 # Board modules include nixpkgs' sd-image.nix before this file so the
-# sdImage.* options exist.
+# sdImage.* options exist; the sdImage settings below are skipped when
+# they do not (the NixOS VM integration test imports this file as a
+# plain system so the DATA contract and OTA units run for real).
 { config, lib, pkgs, options, ... }:
 
 let
@@ -26,6 +28,34 @@ let
       && config.services.beanDaedalus.multiNetwork.defaultMode == "light-kalxas"
     else false;
   python = pkgs.python3.withPackages (_: [ ]);
+
+  # Persistent data contract: ONE DATA mount + subdir bind-mounts (P0-4).
+  # The DATA partition is mounted exactly once at /var/lib/daedalus-data;
+  # every state dir bind-mounts a subdirectory of it. All mounts are
+  # required: an absent DATA partition fails the boot closed instead of
+  # silently running stateless on the SD rootfs (which an OTA generation
+  # swap would then wipe). The partition must exist formatted as ext4
+  # with the configured label; see README provisioning.
+  bindFromData = sub: {
+    device = "/var/lib/daedalus-data/${sub}";
+    fsType = "none";
+    options = [
+      "bind"
+      "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
+      "x-systemd.after=daedalus-data-dirs.service"
+      "x-systemd.requires=daedalus-data-dirs.service"
+    ];
+  };
+  dataFileSystems = {
+    "/var/lib/daedalus-data" = {
+      device = cfg.dataDevice;
+      fsType = "ext4";
+    };
+    "/var/lib/cardano-bean" = bindFromData "cardano-bean";
+    "/var/lib/bean-wallet" = bindFromData "bean-wallet";
+    "/var/lib/caddy" = bindFromData "caddy";
+    "/var/lib/daedalus-ota" = bindFromData "daedalus-ota";
+  };
 
   tty1Display = pkgs.writeShellScriptBin "daedalus-tty1-display" ''
     set -u
@@ -80,6 +110,19 @@ in
       default = 50;
       description = "zram swap as percent of RAM (services.zramSwap.memoryPercent).";
     };
+
+    dataFileSystems = lib.mkOption {
+      type = lib.types.attrsOf lib.types.attrs;
+      readOnly = true;
+      default = dataFileSystems;
+      defaultText = lib.literalMD "the DATA mount + four bind-mounts";
+      description = ''
+        The DATA mount contract as `fileSystems` entries (read-only). The
+        module applies it to `fileSystems`; nixpkgs' qemu-vm.nix replaces
+        `fileSystems` wholesale in VM tests, so the integration test feeds
+        this same attrset to `virtualisation.fileSystems`.
+      '';
+    };
   };
 
   imports = [
@@ -116,60 +159,15 @@ in
       # the post-boot healthcheck instead of reboot-looping (P1-4).
       nodeRequired = lib.mkDefault (!multiNetworkActive);
     };
+    # Same rule for the active wallet served by bean-daedalus-module: in
+    # light-kalxas the image must not queue a start job for the local
+    # mainnet node through bean-wallet.service's Wants= (P1-4).
+    services.bean-daedalus.nodeRequired = lib.mkDefault (!multiNetworkActive);
     services.bean-daedalus-dropkey-sshd.enable = true;
     services.bean-daedalus-tailscale.enable = true;
 
-    # --- Persistent data contract: ONE DATA mount + subdir bind-mounts --------
-    # The DATA partition is mounted exactly once at /var/lib/daedalus-data;
-    # every state dir bind-mounts a subdirectory of it (P0-4). All mounts
-    # are required: an absent DATA partition fails the boot closed instead
-    # of silently running stateless on the SD rootfs (which an OTA
-    # generation swap would then wipe). The partition must exist formatted
-    # as ext4 with the configured label; see README provisioning.
-    fileSystems."/var/lib/daedalus-data" = {
-      device = cfg.dataDevice;
-      fsType = "ext4";
-    };
-    fileSystems."/var/lib/cardano-bean" = {
-      device = "/var/lib/daedalus-data/cardano-bean";
-      fsType = "none";
-      options = [
-        "bind"
-        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
-        "x-systemd.after=daedalus-data-dirs.service"
-        "x-systemd.requires=daedalus-data-dirs.service"
-      ];
-    };
-    fileSystems."/var/lib/bean-wallet" = {
-      device = "/var/lib/daedalus-data/bean-wallet";
-      fsType = "none";
-      options = [
-        "bind"
-        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
-        "x-systemd.after=daedalus-data-dirs.service"
-        "x-systemd.requires=daedalus-data-dirs.service"
-      ];
-    };
-    fileSystems."/var/lib/caddy" = {
-      device = "/var/lib/daedalus-data/caddy";
-      fsType = "none";
-      options = [
-        "bind"
-        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
-        "x-systemd.after=daedalus-data-dirs.service"
-        "x-systemd.requires=daedalus-data-dirs.service"
-      ];
-    };
-    fileSystems."/var/lib/daedalus-ota" = {
-      device = "/var/lib/daedalus-data/daedalus-ota";
-      fsType = "none";
-      options = [
-        "bind"
-        "x-systemd.requires-mounts-for=/var/lib/daedalus-data"
-        "x-systemd.after=daedalus-data-dirs.service"
-        "x-systemd.requires=daedalus-data-dirs.service"
-      ];
-    };
+    # --- Persistent data contract (see dataFileSystems above) ----------------
+    fileSystems = cfg.dataFileSystems;
     # The bind sources live ON the DATA filesystem, so they must be
     # created after the DATA mount and before local-fs resolves the binds.
     systemd.services.daedalus-data-dirs = {
@@ -187,7 +185,12 @@ in
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
-        PrivateTmp = true;
+        # No PrivateTmp here: systemd (>= 258, src/core/unit.c) gives every
+        # PrivateTmp=yes unit an implicit After=systemd-tmpfiles-setup.service
+        # regardless of DefaultDependencies, and tmpfiles-setup is itself
+        # After=local-fs.target -> an ordering cycle with Before=local-fs.target
+        # that systemd breaks by dropping an arbitrary job (N-1). mkdir needs
+        # no /tmp anyway.
         ReadWritePaths = [ "/var/lib/daedalus-data" ];
       };
     };
@@ -227,10 +230,6 @@ in
     # default that populates sdImage.populateRootCommands; board files
     # or the infra host config may replace it with vendor firmware.
     boot.loader.generic-extlinux-compatible.enable = lib.mkDefault true;
-    sdImage = {
-      imageBaseName = lib.mkDefault "bean-daedalus-${cfg.board}";
-      compressImage = true; # zstd-compressed flashable image
-    };
 
     # Deliberately passwordless: appliance login is the in-app
     # bean-wallet user gate; recovery is physical-console or the
@@ -239,5 +238,11 @@ in
 
     time.timeZone = lib.mkDefault "UTC";
     i18n.defaultLocale = lib.mkDefault "en_US.UTF-8";
+  } // lib.optionalAttrs (options ? sdImage) {
+    # Only when nixpkgs' sd-image.nix is imported (board images).
+    sdImage = {
+      imageBaseName = lib.mkDefault "bean-daedalus-${cfg.board}";
+      compressImage = true; # zstd-compressed flashable image
+    };
   };
 }

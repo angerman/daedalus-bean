@@ -23,7 +23,7 @@ ROCK Pi configuration):
 let
   pkgs = import <nixpkgs> { system = "aarch64-linux"; };
   daedalusWeb = pkgs.callPackage ./nix/appliance/daedalus-web.nix {
-    src = ./dist/web; # pre-built off-box; default is ../../dist/web
+    distDir = ./dist/web; # pre-built off-box; default is ../../dist/web
   };
   beanWallet = pkgs.callPackage <off-box bean-wallet package>; # provides share/bean-wallet/bean-wallet.jar
 in {

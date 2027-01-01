@@ -546,9 +546,15 @@ def apply_update(status: dict, manifest_bytes: bytes, artifact: str | None = Non
         if boot_arm_command:
             _run_template(boot_arm_command, path=candidate, tries=str(tries_left))
     except (subprocess.CalledProcessError, OSError, OtaError):
-        if not stage_command:
-            _select_boot(previous_generation)
-        write_status(dict(state, status="stage-failed"), state_path)
+        # The rollback re-select can fail for the same reason the stage
+        # did (e.g. bootloader install refused). stage-failed must still
+        # be persisted, otherwise the state stays "staged" and every
+        # later --apply is refused as "already staged" (P0-3 defect 2).
+        try:
+            if not stage_command:
+                _select_boot(previous_generation)
+        finally:
+            write_status(dict(state, status="stage-failed"), state_path)
         raise
     if reboot_command is not None:
         _run_template(reboot_command, path=manifest["nix_store_path"])
